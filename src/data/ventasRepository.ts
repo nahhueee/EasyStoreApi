@@ -9,7 +9,7 @@ import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
 import { Cliente } from '../models/Cliente';
 import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos } from './ventasAdelantos';
-import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, TIPO_RELACIONADO_ENTREGA_SIN_CARGO } from '../models/ventaEstados';
+import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
 import { TipoComprobante } from '../models/objFacturar';
 import { analizarTalle } from '../services/excelConciliacionService';
 import { FeEmisionesRepo } from './feEmisionesRepository';
@@ -1548,6 +1548,14 @@ class VentasRepository{
                         "UPDATE ventas SET estado = ? WHERE idProceso = ? AND nroProceso = ? AND idCliente = ? AND estado = ? AND fechaBaja IS NULL",
                         [EstadoVenta.APROBADO, IdProceso.PEDIDO, venta.nroRelacionado, venta.idCliente, EstadoVenta.RELACIONADO]
                     );
+                // Pedido o NE armados desde un Presupuesto (nov-2026): el Presupuesto vuelve a Emitido para
+                // poder usarse de nuevo. Mismo criterio de filtro que el bloque anterior (cliente + estado Relacionado).
+                if ((venta.idProceso === IdProceso.PEDIDO || venta.idProceso === IdProceso.NOTA_EMPAQUE)
+                    && venta.tipoRelacionado === TipoRelacionado.PRESUPUESTO && venta.nroRelacionado)
+                    await connection.query(
+                        "UPDATE ventas SET estado = ? WHERE idProceso = ? AND nroProceso = ? AND idCliente = ? AND estado = ? AND fechaBaja IS NULL",
+                        [EstadoVenta.EMITIDO, IdProceso.PRESUPUESTO, venta.nroRelacionado, venta.idCliente, EstadoVenta.RELACIONADO]
+                    );
                 await connection.commit();
             } catch (e) {
                 await connection.rollback();
@@ -1958,7 +1966,28 @@ class VentasRepository{
 function FiltroEstadoSql(estado: any): string {
     if (typeof estado !== 'string' || estado === '') return '';
     const valido = (Object.values(EstadoVenta) as string[]).includes(estado);
-    return valido ? ` AND v.estado = '${estado}'` : '';
+    if (!valido) return '';
+    // Asociado/Asociada: hay filas con los dos géneros (la Nota de Empaque quedó con 'Asociado' en
+    // datos viejos), así que el filtro del listado los trae juntos (nov-2026).
+    if (estado === EstadoVenta.ASOCIADO || estado === EstadoVenta.ASOCIADA)
+        return ` AND v.estado IN ('${EstadoVenta.ASOCIADO}', '${EstadoVenta.ASOCIADA}')`;
+    return ` AND v.estado = '${estado}'`;
+}
+
+// Orden del listado (nov-2026). Lista blanca: nunca se arma el SQL con el texto que llega del front.
+// Al ordenar por entrega las ventas sin fecha de entrega van siempre al final.
+function OrdenVentasSql(orden: any, direccion: any): string {
+    const dir = String(direccion ?? '').toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+    switch (orden) {
+        case 'fechaEntrega':
+            return ` ORDER BY (v.fechaEntrega IS NULL) ASC, v.fechaEntrega ${dir}, v.fecha DESC, v.hora DESC, v.id DESC `;
+        case 'total':
+            return ` ORDER BY v.total ${dir}, v.id DESC `;
+        case 'fecha':
+            return ` ORDER BY v.fecha ${dir}, v.hora ${dir}, v.id ${dir} `;
+        default:
+            return " ORDER BY v.fecha DESC, v.hora DESC, v.id DESC ";
+    }
 }
 
 // Entregas sin cargo con mercadería sin devolver (F4.3): entregado (prendas + servicios de la ESC)
@@ -2032,6 +2061,9 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<string>{
             filtro += " AND v.nroProceso = " + filtros.nroProceso;
         }
         filtro += FiltroEstadoSql(filtros.estado);
+        // Solo documentos abiertos (nov-2026, atajo "Entregas de esta semana"): excluye los ya cerrados/usados.
+        if (filtros.soloPendientes)
+            filtro += ` AND v.estado NOT IN (${ESTADOS_PRE_CERRADOS.map(e => `'${e}'`).join(', ')})`;
         if (filtros.conSaldoPorDevolver) filtro += FiltroConSaldoPorDevolverSql();
 
         if (filtros.fechas?.length === 2 && filtros.fechas[0] && filtros.fechas[1]) {
@@ -2100,7 +2132,7 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<string>{
                 filtro +
                 " GROUP BY v.id " +
                 ((filtros.desdeCuenta && filtros.desdeCuenta == true) ? ', p.entregado' : '') +
-                " ORDER BY v.fecha DESC, v.hora DESC, v.id DESC " +
+                OrdenVentasSql(filtros.orden, filtros.direccion) +
                 paginado +
                 endCount;
         return query;

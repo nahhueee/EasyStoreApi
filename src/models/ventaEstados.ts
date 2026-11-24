@@ -52,6 +52,9 @@ export enum TipoRelacionado {
  * ESTADO_VENTA en el front (venta.constants.ts).
  */
 export enum EstadoVenta {
+    // Estado inicial del Presupuesto (nov-2026): cargado y guardado, seguramente enviado al cliente.
+    // Solo aplica a Presupuesto: Pedido/Factura/Cotización siguen naciendo Aprobado.
+    EMITIDO = "Emitido",
     APROBADO = "Aprobado",
     APROBADA = "Aprobada",
     PENDIENTE = "Pendiente",
@@ -162,7 +165,7 @@ export function ResolverEstadoRelacionado(idProcesoVenta?: number, tipoRelaciona
  * Factura/Cotización/NC/ND quedan afuera a propósito: no aplica esta baja.
  */
 export const ESTADOS_ABIERTOS_BAJA: Partial<Record<IdProceso, EstadoVenta[]>> = {
-    [IdProceso.PRESUPUESTO]:  [EstadoVenta.APROBADO],
+    [IdProceso.PRESUPUESTO]:  [EstadoVenta.EMITIDO],
     [IdProceso.PEDIDO]:       [EstadoVenta.APROBADO],
     [IdProceso.NOTA_EMPAQUE]: [EstadoVenta.PENDIENTE, EstadoVenta.APROBADA],
 };
