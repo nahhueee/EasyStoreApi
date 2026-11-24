@@ -50,6 +50,17 @@ router.post('/agregar', async (req:Request, res:Response) => {
     }
 });
 
+router.post('/agregar-rapido', async (req:Request, res:Response) => {
+    try{ 
+        res.json(await ClientesRepo.AgregarRapido(req.body));
+
+    } catch(error:any){
+        let msg = "Error al intentar agregar el cliente.";
+        logger.error(msg + " " + error.message);
+        res.status(500).send(msg);
+    }
+});
+
 router.put('/modificar', async (req:Request, res:Response) => {
     try{ 
         res.json(await ClientesRepo.Modificar(req.body));

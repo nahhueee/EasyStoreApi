@@ -204,6 +204,37 @@ class ClientesRepository{
         }
     }
 
+    // Alta rapida desde Presupuesto: solo nombre (y telefono opcional). Deja SIN cargar condicion de
+    // IVA, tipo y numero de documento a proposito: el front bloquea la facturacion de ese cliente
+    // hasta que se completen (ver ConfirmarFacturacion en addmod-ventas). Devuelve el id para que
+    // el Presupuesto lo deje seleccionado. Misma validacion de nombre duplicado que Agregar.
+    async AgregarRapido(data:any): Promise<{ok:boolean, mensaje?:string, id?:number}>{
+        const connection = await db.getConnection();
+
+        try {
+            const nombre = String(data?.nombre ?? '').trim();
+            if(nombre === '')
+                return { ok:false, mensaje:"Ingresá el nombre del cliente." };
+
+            if(await ValidarExistencia(connection, { nombre, id: 0 }, false))
+                return { ok:false, mensaje:"Ya existe un cliente con el mismo nombre." };
+
+            //idListaPrecio es NOT NULL: 1 = CONSUMIDOR FINAL. Condicion de pago 1 = CONTADO.
+            const [result]: any = await connection.query(
+                "INSERT INTO clientes(nombre, telefono, idCondicionPago, idListaPrecio, inicial, inicialHistorico, fechaAlta, diasVencimiento) " +
+                "VALUES(?, ?, 1, 1, 0, 0, ?, 0)",
+                [nombre.toUpperCase(), data?.telefono ? String(data.telefono).trim() : null, moment().format('YYYY-MM-DD HH:mm:ss')]
+            );
+
+            return { ok:true, id: result.insertId };
+
+        } catch (error:any) {
+            throw error;
+        } finally{
+            connection.release();
+        }
+    }
+
     async Modificar(data:any): Promise<string>{
         const connection = await db.getConnection();
         
