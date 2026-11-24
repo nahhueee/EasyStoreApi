@@ -342,8 +342,19 @@ class ProductosRepository{
         const connection = await db.getConnection();
 
         try {
-            let consulta = await ObtenerQueryProdPresupuesto(filtro,false);
-            const [rows] = await connection.query(consulta);
+            // Antes se reutilizaba ObtenerQueryProdPresupuesto (arma el listado paginado y no
+            // tiene ningun WHERE), asi que la busqueda devolvia siempre todo el catalogo.
+            // Consulta propia, parametrizada: por codigo o nombre, ignorando mayusculas.
+            const texto = String(filtro ?? '').trim();
+            if (texto === '') return [];
+
+            const like = '%' + texto.replace(/[\\%_]/g, '\\$&') + '%';
+            const [rows] = await connection.query(
+                " SELECT id, codigo, nombre, sugerido FROM productos_presupuesto " +
+                " WHERE codigo LIKE ? OR nombre LIKE ? " +
+                " ORDER BY nombre ASC LIMIT 50",
+                [like, like]
+            );
 
             const productos:ProductoPresupuesto[] = [];
            
