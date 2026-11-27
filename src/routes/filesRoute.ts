@@ -21,6 +21,7 @@ import { crearExcelEntregasSinCargo } from '../services/excelEntregasSinCargoSer
 import { crearExcelLibroIvaVentas } from '../services/excelLibroIvaService';
 import { crearExcelConciliacion } from '../services/excelConciliacionService';
 import { crearExcelProductos } from '../services/excelProductosService';
+import { crearExcelPedidosPendientes } from '../services/excelPedidosPendientesService';
 import { crearExcelClientes } from '../services/excelClientesService';
 import { crearExcelCuentas } from '../services/excelCuentasService';
 import { crearExcelCuentasProveedores } from '../services/excelCuentasProveedoresService';
@@ -131,6 +132,31 @@ router.post('/prefacturacion-excel', async (req, res) => {
         res.send(buffer);
     } catch(error:any){
         let msg = "Error al intentar generar el excel de pre-facturación.";
+        logger.error(msg + " " + error.message);
+        res.status(500).send(msg);
+    }
+});
+
+// Informe de pedidos pendientes de entrega (nov-2026): una versión para Producción (sin Total) y otra para
+// Administración (valorizada), ambas con la hoja "Sin stock". El rango de fecha de entrega es obligatorio.
+router.post('/pedidos-pendientes-excel', async (req, res) => {
+    try {
+        const fechas = req.body?.fechasEntrega;
+        if (!Array.isArray(fechas) || fechas.length !== 2 || !fechas[0] || !fechas[1]) {
+            res.status(400).send("Indicá la fecha de entrega desde y hasta.");
+            return;
+        }
+        const conTotales = req.body?.tipoInforme === 'administracion';
+
+        const datos = await VentasRepo.ObtenerPedidosPendientes(req.body);
+        const buffer = await crearExcelPedidosPendientes(datos, conTotales);
+
+        res.setHeader('Content-Disposition', 'attachment; filename="pedidos-pendientes.xlsx"');
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+
+        res.send(buffer);
+    } catch(error:any){
+        let msg = "Error al intentar generar el informe de pedidos pendientes.";
         logger.error(msg + " " + error.message);
         res.status(500).send(msg);
     }

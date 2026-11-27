@@ -804,6 +804,7 @@ class VentasRepository{
             SELECT
                 v.id AS idVenta,
                 vp.id AS idLinea,
+                vp.idProducto,
                 IF(vp.tipoItem = '${TipoItemVenta.CATALOGO}', 'Prenda', 'No catalogado') AS tipoItem,
                 tp.descripcion AS producto,
                 sp.descripcion AS tipo,
@@ -857,6 +858,111 @@ class VentasRepository{
             connection.release();
         }
     }
+    //#region INFORME PEDIDOS PENDIENTES
+    // Informe de pedidos pendientes de entrega (nov-2026, pedido del cliente): sirve a Producción y a
+    // Administración (la diferencia, el Total, la resuelve el servicio Excel) y marca los pedidos que no
+    // se pueden entregar por falta de stock. Reutiliza las queries del export de Pre-Facturación.
+    //
+    // "Pendiente de entrega" NO es lo mismo que "no cerrado" (ESTADOS_PRE_CERRADOS): un Pedido pasado a
+    // Nota de Empaque queda Relacionado y sigue sin entregarse hasta que esa NE se factura. Entonces:
+    //  - Aprobado / Asociado: pendiente.
+    //  - Relacionado: pendiente salvo que exista una NE vigente de ese Pedido ya Facturada.
+    // Stock: se compara contra el DISPONIBLE (físico - NE aprobadas) consumiéndolo pedido por pedido en
+    // orden de fecha de entrega (si dos piden la última prenda, el segundo queda sin stock). Los pedidos
+    // con una NE Aprobada se excluyen del chequeo: esa mercadería ya está reservada para ellos.
+    async ObtenerPedidosPendientes(filtros:any){
+        const fechasEntrega = filtros?.fechasEntrega;
+        const base = { idProceso: IdProceso.PEDIDO, fechasEntrega };
+
+        const connection = await db.getConnection();
+        let estadoPedidos: RowDataPacket[];
+        try {
+            const desde = moment.utc(fechasEntrega[0]).format('YYYY-MM-DD');
+            const hasta = moment.utc(fechasEntrega[1]).add(1, 'day').format('YYYY-MM-DD');
+            const neVigente = (estado: string) => `
+                EXISTS (SELECT 1 FROM ventas ne
+                        WHERE ne.idProceso = ${IdProceso.NOTA_EMPAQUE}
+                          AND ne.tipoRelacionado = '${TipoRelacionado.PEDIDO}'
+                          AND ne.nroRelacionado = v.nroProceso
+                          AND ne.idCliente = v.idCliente
+                          AND ne.fechaBaja IS NULL
+                          AND ne.estado = '${estado}')`;
+            [estadoPedidos] = await connection.query<RowDataPacket[]>(`
+                SELECT v.id AS idVenta, ${neVigente(EstadoVenta.APROBADA)} AS neAprobada
+                FROM ventas v
+                WHERE v.fechaBaja IS NULL
+                  AND v.idProceso = ${IdProceso.PEDIDO}
+                  AND v.fechaEntrega >= ? AND v.fechaEntrega < ?
+                  AND (v.estado IN ('${EstadoVenta.APROBADO}', '${EstadoVenta.ASOCIADO}')
+                       OR (v.estado = '${EstadoVenta.RELACIONADO}' AND NOT ${neVigente(EstadoVenta.FACTURADA)}))
+            `, [desde, hasta]);
+        } finally {
+            connection.release();
+        }
+
+        const flags = new Map<number, boolean>(estadoPedidos.map(r => [Number(r.idVenta), !!r.neAprobada]));
+
+        // Orden del informe: fecha de entrega ascendente (después fecha de carga e id).
+        const documentos = (await this.ObtenerReportePreFacturacion(base))
+            .filter(d => flags.has(Number(d.idVenta)))
+            .sort((a, b) => moment(a.fechaEntrega).valueOf() - moment(b.fechaEntrega).valueOf()
+                         || moment(a.fecha).valueOf() - moment(b.fecha).valueOf()
+                         || Number(a.idVenta) - Number(b.idVenta));
+
+        const detalleCompleto = await this.ObtenerDetallePreFacturacion(base);
+        const detalle = {
+            productos: detalleCompleto.productos.filter(l => flags.has(Number(l.idVenta))),
+            servicios: detalleCompleto.servicios.filter(l => flags.has(Number(l.idVenta))),
+        };
+
+        // --- Cruce contra stock ---
+        const idsProducto = [...new Set(detalle.productos
+            .filter(l => l.tipoItem === 'Prenda' && l.idProducto)
+            .map(l => Number(l.idProducto)))];
+        const stock = await ProductosRepo.ObtenerStockDisponibleLote(idsProducto);
+
+        // Línea de talles de cada prenda (para leer las columnas de talle del detalle).
+        detalle.productos.forEach(l => { l.lineaTalle = stock.get(Number(l.idProducto))?.lineaTalle ?? ''; });
+
+        const restante = new Map<string, number>();
+        const sinStock: any[] = [];
+        const pedidosSinStock = new Set<number>();
+        const lineasPorPedido = new Map<number, any[]>();
+        detalle.productos.filter(l => l.tipoItem === 'Prenda').forEach(l => {
+            const lista = lineasPorPedido.get(Number(l.idVenta)) ?? [];
+            lista.push(l);
+            lineasPorPedido.set(Number(l.idVenta), lista);
+        });
+
+        for (const doc of documentos) {
+            if (flags.get(Number(doc.idVenta))) continue; // NE aprobada: ya reservado
+            for (const l of lineasPorPedido.get(Number(doc.idVenta)) ?? []) {
+                const info = stock.get(Number(l.idProducto));
+                for (let i = 0; i < 10; i++) {
+                    const pedido = Number(l[`t${i + 1}`]) || 0;
+                    if (pedido <= 0) continue;
+                    const talle = info?.talles[i] ?? `T${i + 1}`;
+                    const clave = `${l.idProducto}|${talle}`;
+                    const disponible = restante.get(clave) ?? (info?.disponible[talle] ?? 0);
+                    const falta = Math.max(0, pedido - disponible);
+                    restante.set(clave, Math.max(0, disponible - pedido));
+                    if (falta > 0) {
+                        pedidosSinStock.add(Number(doc.idVenta));
+                        sinStock.push({
+                            idVenta: Number(doc.idVenta), fechaEntrega: doc.fechaEntrega, nroProceso: doc.nroProceso,
+                            cliente: doc.cliente, codigo: l.codigo, articulo: l.articulo, color: l.color,
+                            talle, pedido, disponible, falta,
+                        });
+                    }
+                }
+            }
+        }
+        documentos.forEach(d => { d.sinStock = pedidosSinStock.has(Number(d.idVenta)); });
+
+        return { documentos, detalle, sinStock };
+    }
+    //#endregion
+
     //#endregion
 
     //#region OBTENER
@@ -1253,6 +1359,14 @@ class VentasRepository{
 
     async Agregar(venta:Venta, usuario: string): Promise<string>{
         const connection = await db.getConnection();
+
+        // Fecha de entrega obligatoria en Pedido y Nota de Empaque (nov-2026): el front la exige, pero esa
+        // validación es cosmética - esta es la real (cubre también "Pasar a NE" y POSTs armados a mano).
+        const errorFechaEntrega = ValidarFechaEntregaObligatoria(venta);
+        if (errorFechaEntrega) {
+            connection.release();
+            throw new AppError(CodigoError.VALIDACION, errorFechaEntrega, 400, { modulo: 'VentasRepository', metodo: 'Agregar' });
+        }
 
         // Un Presupuesto facturado es una conversión FIEL: las líneas no se pueden tocar
         // (decisión de negocio, ago-2026). El front bloquea la grilla, pero ese bloqueo es
@@ -1736,6 +1850,10 @@ class VentasRepository{
     }
 
     async Modificar(venta:Venta, usuario: string): Promise<string>{
+        const errorFechaEntrega = ValidarFechaEntregaObligatoria(venta);
+        if (errorFechaEntrega)
+            throw new AppError(CodigoError.VALIDACION, errorFechaEntrega, 400, { modulo: 'VentasRepository', metodo: 'Modificar' });
+
         const connection = await db.getConnection();
 
         try {
@@ -2733,6 +2851,15 @@ async function InsertMovimientoFondo(connection, movimiento): Promise<void> {
     } catch (error) {
         throw error;
     }
+}
+
+// Fecha de entrega obligatoria (nov-2026, pedido del cliente): Pedido y Nota de Empaque no se pueden
+// guardar sin ella. El Presupuesto queda afuera a propósito (una cotización no compromete entrega).
+// Solo mira el documento que se está guardando: no toca los viejos sin fecha hasta que se editen.
+function ValidarFechaEntregaObligatoria(venta: Venta): string | null {
+    if (venta.idProceso !== IdProceso.PEDIDO && venta.idProceso !== IdProceso.NOTA_EMPAQUE) return null;
+    if (venta.fechaEntrega && moment(venta.fechaEntrega).isValid()) return null;
+    return 'La fecha de entrega es obligatoria.';
 }
 
 // Valida que una venta que se factura a partir de un Presupuesto sea una copia fiel de

@@ -561,6 +561,72 @@ class ProductosRepository{
         });
     }
 
+    // Stock disponible por talle de VARIOS productos en una sola vuelta (informe de pedidos pendientes,
+    // nov-2026): evita llamar ObtenerStockDisponiblePorProducto producto por producto. Mismo criterio de
+    // reserva que ObtenerReservadoPorTalle (ESTADO_QUE_RESERVA_STOCK: hoy solo la NE Aprobada vigente).
+    // Devuelve idProducto -> { lineaTalle ('XXP-XP-PE-...'), talles (en el orden de las columnas t1..tN),
+    // disponible por nombre de talle (stock físico - reservado, nunca negativo) }.
+    async ObtenerStockDisponibleLote(idsProducto: number[]) {
+        const resultado = new Map<number, { lineaTalle: string; talles: string[]; disponible: Record<string, number> }>();
+        if (!idsProducto.length) return resultado;
+
+        const [stock]: any = await db.query(
+            `SELECT tp.idProducto, tp.talle, tp.cantidad, lt.descripcion AS lineaTalle
+             FROM talles_producto tp
+             LEFT JOIN lineas_talle lt ON lt.id = tp.idLineaTalle
+             WHERE tp.idProducto IN (?)`,
+            [idsProducto]
+        );
+
+        const fisico = new Map<number, Record<string, number>>();
+        for (const r of stock) {
+            const id = Number(r.idProducto);
+            if (!resultado.has(id)) {
+                const linea: string = r.lineaTalle ?? '';
+                resultado.set(id, { lineaTalle: linea, talles: linea ? linea.split('-') : [], disponible: {} });
+                fisico.set(id, {});
+            }
+            fisico.get(id)![r.talle] = Number(r.cantidad) || 0;
+        }
+
+        const reservantes = Object.entries(ESTADO_QUE_RESERVA_STOCK);
+        const condicionesProceso = reservantes.map(() => '(v.idProceso = ? AND v.estado = ?)').join(' OR ');
+        const params: any[] = [TipoItemVenta.CATALOGO, idsProducto];
+        reservantes.forEach(([idProceso, estado]) => params.push(Number(idProceso), estado));
+
+        const [reservas]: any = await db.query(
+            `SELECT vp.idProducto,
+                    SUM(IFNULL(vp.t1, 0)) AS t1, SUM(IFNULL(vp.t2, 0)) AS t2, SUM(IFNULL(vp.t3, 0)) AS t3,
+                    SUM(IFNULL(vp.t4, 0)) AS t4, SUM(IFNULL(vp.t5, 0)) AS t5, SUM(IFNULL(vp.t6, 0)) AS t6,
+                    SUM(IFNULL(vp.t7, 0)) AS t7, SUM(IFNULL(vp.t8, 0)) AS t8, SUM(IFNULL(vp.t9, 0)) AS t9,
+                    SUM(IFNULL(vp.t10, 0)) AS t10
+             FROM ventas_productos vp
+             INNER JOIN ventas v ON vp.idVenta = v.id
+             WHERE vp.tipoItem = ? AND vp.idProducto IN (?) AND v.fechaBaja IS NULL
+               AND (${condicionesProceso})
+             GROUP BY vp.idProducto`,
+            params
+        );
+
+        const reservado = new Map<number, Record<string, number>>();
+        for (const r of reservas) {
+            const info = resultado.get(Number(r.idProducto));
+            if (!info) continue;
+            const porTalle: Record<string, number> = {};
+            info.talles.forEach((t, i) => { porTalle[t] = Number(r[`t${i + 1}`]) || 0; });
+            reservado.set(Number(r.idProducto), porTalle);
+        }
+
+        for (const [id, info] of resultado) {
+            for (const talle of info.talles) {
+                const fis = fisico.get(id)?.[talle] ?? 0;
+                const res = reservado.get(id)?.[talle] ?? 0;
+                info.disponible[talle] = Math.max(0, fis - res);
+            }
+        }
+        return resultado;
+    }
+
     async ObtenerTallesProducto(idProducto:number):Promise<any>{
         const connection = await db.getConnection();
         try {
