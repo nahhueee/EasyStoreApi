@@ -7,6 +7,7 @@ import { ResultSetHeader, RowDataPacket } from 'mysql2';
 import { PoolConnection } from 'mysql2/promise';
 import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
+import logger from '../log/loggerGeneral';
 import { Cliente } from '../models/Cliente';
 import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos } from './ventasAdelantos';
 import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
@@ -1115,7 +1116,7 @@ class VentasRepository{
         // Nota de Empaque: facturas de adelanto vinculadas (oct-2026, ver ventasAdelantos.ts).
         if (venta.idProceso === IdProceso.NOTA_EMPAQUE) venta.adelantos = await AdelantosDeNE(connection, venta.id!);
         // Factura final de una NE con adelantos (F3): los trae para mostrar "Adelanto s/ Fact. ..." en el resumen.
-        else if (venta.idProceso === IdProceso.FACTURA && venta.tipoRelacionado === TipoRelacionado.NOTA_EMPAQUE && venta.nroRelacionado) {
+        else if ((venta.idProceso === IdProceso.FACTURA || venta.idProceso === IdProceso.COTIZACION) && venta.tipoRelacionado === TipoRelacionado.NOTA_EMPAQUE && venta.nroRelacionado) {
             const adelantosFinal = await AdelantosDeNEPorNro(connection, venta.nroRelacionado);
             if (adelantosFinal.length > 0) venta.adelantos = adelantosFinal;
         }
@@ -1362,7 +1363,7 @@ class VentasRepository{
 
         // Fecha de entrega obligatoria en Pedido y Nota de Empaque (nov-2026): el front la exige, pero esa
         // validación es cosmética - esta es la real (cubre también "Pasar a NE" y POSTs armados a mano).
-        const errorFechaEntrega = ValidarFechaEntregaObligatoria(venta);
+        const errorFechaEntrega = ValidarFechaEntregaObligatoria(venta) ?? ValidarDatosFacturacionNotaEmpaque(venta);
         if (errorFechaEntrega) {
             connection.release();
             throw new AppError(CodigoError.VALIDACION, errorFechaEntrega, 400, { modulo: 'VentasRepository', metodo: 'Agregar' });
@@ -1850,7 +1851,7 @@ class VentasRepository{
     }
 
     async Modificar(venta:Venta, usuario: string): Promise<string>{
-        const errorFechaEntrega = ValidarFechaEntregaObligatoria(venta);
+        const errorFechaEntrega = ValidarFechaEntregaObligatoria(venta) ?? ValidarDatosFacturacionNotaEmpaque(venta);
         if (errorFechaEntrega)
             throw new AppError(CodigoError.VALIDACION, errorFechaEntrega, 400, { modulo: 'VentasRepository', metodo: 'Modificar' });
 
@@ -1955,7 +1956,7 @@ class VentasRepository{
             // dos aprobaciones simultáneas de la misma prenda no pasen las dos. La primera lectura
             // tiene que ser con lock (ver ValidarDisponibleReservas).
             const [filas]: any = await connection.query(
-                "SELECT idProceso, estado, fechaBaja FROM ventas WHERE id = ? FOR UPDATE",
+                "SELECT idProceso, estado, fechaBaja, idEmpresa, idTComprobante FROM ventas WHERE id = ? FOR UPDATE",
                 [data.idVenta]
             );
             const fila = filas?.[0];
@@ -1980,12 +1981,42 @@ class VentasRepository{
                 );
                 await ProductosRepo.ValidarDisponibleReservas(connection, items, { excluirVenta: data.idVenta });
 
+                // Las NE anteriores a nov-2026 no tienen empresa ni comprobante: hay que completarlos (editando la
+                // nota) antes de aprobarlas, porque la aprobación es justamente el control de esos datos.
+                if (!fila.idEmpresa || !fila.idTComprobante) {
+                    throw new AppError(
+                        CodigoError.VALIDACION,
+                        'La nota de empaque no tiene cargados los datos de facturación (empresa y tipo de comprobante). Editala, completalos y volvé a aprobarla.',
+                        409,
+                        { modulo: 'VentasRepository', metodo: 'Aprobar', idVenta: data.idVenta }
+                    );
+                }
+
+                // Aprobador elegido a mano (nov-2026): en la fábrica las máquinas se comparten entre
+                // usuarios, así que quien aprueba no es necesariamente el de la sesión. Se valida
+                // acá porque el front solo es una ayuda: tiene que existir y no ser "admin".
+                const [aprobadores]: any = await connection.query(
+                    "SELECT usuario FROM usuarios WHERE id = ? AND LOWER(usuario) <> 'admin'",
+                    [data.idUsuarioAprobador ?? 0]
+                );
+                const aprobador: string | undefined = aprobadores?.[0]?.usuario;
+                if (!aprobador) {
+                    throw new AppError(
+                        CodigoError.VALIDACION,
+                        'Tenés que elegir el usuario que aprueba la nota de empaque.',
+                        400,
+                        { modulo: 'VentasRepository', metodo: 'Aprobar', idVenta: data.idVenta }
+                    );
+                }
+
                 // Se registra quién y cuándo aprobó (auditoría de la NE, oct-2026): no hay roles de
-                // aprobación, así que esto es lo que permite reconstruir el control después.
+                // aprobación, así que esto es lo que permite reconstruir el control después. El
+                // usuario de la sesión no se pierde: queda en el log junto al aprobador elegido.
                 await connection.query(
                     `UPDATE ventas SET estado = '${EstadoVenta.APROBADA}', usuarioAprobacion = ?, fechaAprobacion = NOW() WHERE id = ? AND idProceso = ${IdProceso.NOTA_EMPAQUE} AND estado = '${EstadoVenta.PENDIENTE}'`,
-                    [usuario ?? null, data.idVenta]
+                    [aprobador, data.idVenta]
                 );
+                logger.info(`NE ${data.idVenta} aprobada por ${aprobador} (sesión: ${usuario ?? 'desconocido'}).`);
             }
 
             await connection.commit();
@@ -2236,12 +2267,13 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<string>{
 
         //Arma la Query con el paginado y los filtros correspondientes
         query = count +
-                " SELECT v.*, c.nombre, c.razonSocial, c.idCondIva, c.idTipoDocumento, c.documento, c.idCategoria, ci.descripcion AS condicionIva, pv.descripcion AS proceso, e.razonSocial AS empresa, tc.descripcion AS tipoComprobante, td.descripcion AS tipoDescuento " +
+                " SELECT v.*, c.nombre, c.razonSocial, c.idCondIva, c.idTipoDocumento, c.documento, c.idCategoria, ci.descripcion AS condicionIva, pv.descripcion AS proceso, ptv.descripcion AS punto, e.razonSocial AS empresa, tc.descripcion AS tipoComprobante, td.descripcion AS tipoDescuento " +
                 condicional + 
                 " FROM ventas v " + 
                 " LEFT JOIN clientes c ON c.id = v.idCliente " +
                 " LEFT JOIN procesos_venta pv ON pv.id = v.idProceso " +
                 " LEFT JOIN empresas e ON e.id = v.idEmpresa " +
+                " LEFT JOIN puntos_venta ptv ON ptv.id = v.idPunto " +
                 " LEFT JOIN tipos_comprobantes tc ON tc.id = v.idTComprobante " +
                 " LEFT JOIN tipos_descuento td ON td.id = v.idTDescuento " +
                 " LEFT JOIN condiciones_iva ci ON ci.id = c.idCondIva " +
@@ -2862,6 +2894,17 @@ function ValidarFechaEntregaObligatoria(venta: Venta): string | null {
     return 'La fecha de entrega es obligatoria.';
 }
 
+// Datos de facturación obligatorios en la Nota de Empaque (nov-2026, pedido del cliente): la NE es el
+// paso de control previo a facturar, así que se carga con empresa y tipo de comprobante (Factura A/B/C o
+// Cotización) para que se controlen e impriman ANTES de aprobarla. El punto de venta ya es obligatorio
+// en toda venta. Solo mira la NE que se guarda: las viejas sin estos datos se completan al editarlas.
+function ValidarDatosFacturacionNotaEmpaque(venta: Venta): string | null {
+    if (venta.idProceso !== IdProceso.NOTA_EMPAQUE) return null;
+    if (!venta.idEmpresa) return 'La empresa con la que se va a facturar es obligatoria en la nota de empaque.';
+    if (!venta.idTipoComprobante) return 'El tipo de comprobante con el que se va a facturar es obligatorio en la nota de empaque.';
+    return null;
+}
+
 // Valida que una venta que se factura a partir de un Presupuesto sea una copia fiel de
 // ese presupuesto: mismos ítems, mismas cantidades, mismos precios unitarios. Devuelve
 // null si está OK, o el mensaje de error si no.
@@ -3197,7 +3240,7 @@ async function ValidarFacturacionDeNotaEmpaque(connection, venta:Venta): Promise
     if (!esFacturaDesdeNota || !venta.nroRelacionado) return null;
 
     const [notas]: any = await connection.query(
-        `SELECT id, estado, idCliente FROM ventas WHERE idProceso = ${IdProceso.NOTA_EMPAQUE} AND nroProceso = ? AND fechaBaja IS NULL ORDER BY id DESC LIMIT 1`,
+        `SELECT id, estado, idCliente, idEmpresa, idTComprobante FROM ventas WHERE idProceso = ${IdProceso.NOTA_EMPAQUE} AND nroProceso = ? AND fechaBaja IS NULL ORDER BY id DESC LIMIT 1`,
         [venta.nroRelacionado]
     );
     if (!Array.isArray(notas) || notas.length === 0)
@@ -3205,12 +3248,15 @@ async function ValidarFacturacionDeNotaEmpaque(connection, venta:Venta): Promise
 
     const nota = notas[0];
 
-    // Adelantos (oct-2026, F3): una NE con adelantos vinculados solo se factura con una Factura fiscal
-    // (A/B/C) por el SALDO. Cotización y Entrega sin cargo no cobran el adelanto: se bloquean (para
-    // usarlas hay que desvincular los adelantos de la nota).
+    // Adelantos (oct-2026, F3): una NE con adelantos vinculados se factura con una Factura fiscal (A/B/C)
+    // por el SALDO. Desde nov-2026 también puede cerrarse con una Cotización cuando los adelantos cubren
+    // el total (una factura fiscal por $0 no se puede emitir en ARCA): esa Cotización lleva el adelanto
+    // como línea negativa y queda en $0 (ver más abajo). La Entrega sin cargo no cobra el adelanto: se
+    // bloquea (para usarla hay que desvincular los adelantos de la nota).
     const adelantosNE = await AdelantosDeNE(connection, nota.id);
-    if (adelantosNE.length > 0 && venta.idProceso !== IdProceso.FACTURA)
-        return `La nota de empaque Nro ${venta.nroRelacionado} tiene adelantos facturados vinculados: solo se puede facturar con comprobante fiscal (Factura A/B/C). Para cotizarla o hacer una entrega sin cargo, desvinculá primero los adelantos en la nota.`;
+    if (adelantosNE.length > 0 && venta.idProceso !== IdProceso.FACTURA && venta.idProceso !== IdProceso.COTIZACION)
+        return `La nota de empaque Nro ${venta.nroRelacionado} tiene adelantos facturados vinculados: solo se puede facturar con comprobante fiscal (Factura A/B/C) o cerrar con Cotización si los adelantos cubren el total. Para hacer una entrega sin cargo, desvinculá primero los adelantos en la nota.`;
+    const cierreConAdelantos = adelantosNE.length > 0 && venta.idProceso === IdProceso.COTIZACION;
 
     if (nota.estado !== EstadoVenta.APROBADA) {
         let yaRelacionada = false;
@@ -3290,6 +3336,24 @@ async function ValidarFacturacionDeNotaEmpaque(connection, venta:Venta): Promise
         return lineasAdelanto.length > 0
             ? `La nota de empaque Nro ${venta.nroRelacionado} no tiene adelantos vinculados: la factura no puede llevar una línea de adelanto aplicado.`
             : null;
+    }
+
+    // Cierre con Cotización (nov-2026): los adelantos tienen que cubrir todo lo que se entrega. La línea de
+    // adelanto resta lo que vale la Cotización (no puede ser más de lo adelantado) y el total queda en $0.
+    if (cierreConAdelantos) {
+        for (const a of adelantosNE) {
+            if (Number(a.idEmpresa) !== Number(venta.idEmpresa))
+                return `El adelanto Nro ${a.nroProceso} se facturó con otra empresa (${a.empresa ?? a.idEmpresa}): la cotización de cierre tiene que ser de la misma empresa que el adelanto.`;
+        }
+        const adelantado = redondear2(adelantosNE.reduce((acc, a) => acc + Number(a.total ?? 0), 0));
+        if (lineasAdelanto.length !== 1)
+            return `La cotización de cierre tiene que llevar una sola línea de adelanto aplicado.`;
+        const aplicado = redondear2(-Number(lineasAdelanto[0].total ?? 0));
+        if (aplicado < -0.01 || aplicado > adelantado + 0.01)
+            return `El adelanto aplicado ($${aplicado}) no puede superar lo adelantado ($${adelantado}).`;
+        if (Math.abs(redondear2(Number(venta.total ?? 0))) >= 0.01)
+            return `Los adelantos no cubren el total de la nota de empaque Nro ${venta.nroRelacionado}: la cotización de cierre tiene que quedar en $0. Si queda saldo, facturalo con Factura A/B/C.`;
+        return null;
     }
 
     for (const a of adelantosNE) {

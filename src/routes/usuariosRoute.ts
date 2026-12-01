@@ -39,6 +39,17 @@ router.get('/selector-cargos', async (req:Request, res:Response) => {
     }
 });
 
+router.get('/selector-aprobadores', async (req:Request, res:Response) => {
+    try{ 
+        res.json(await UsuariosRepo.AprobadoresSelector());
+
+    } catch(error:any){
+        let msg = "Error al obtener los usuarios aprobadores.";
+        logger.error(msg + " " + error.message);
+        res.status(500).send(msg);
+    }
+});
+
 router.get('/selector', async (req:Request, res:Response) => {
     try{ 
         res.json(await UsuariosRepo.UsuariosSelector());

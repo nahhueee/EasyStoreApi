@@ -206,6 +206,14 @@ export async function GuardarAdelantosNE(connection: PoolConnection, venta: Vent
     if (empresas.size > 1 || tipos.size > 1)
         throw error('Los adelantos de una nota de empaque tienen que ser de la misma empresa y del mismo tipo de comprobante.', idNE);
 
+    // La NE se carga con la empresa y el comprobante con los que se va a facturar (nov-2026): con adelantos
+    // tienen que ser los del adelanto, porque el saldo se factura con esos mismos datos.
+    const [primero] = filas as any[];
+    if (venta.idEmpresa != null && Number(venta.idEmpresa) !== Number(primero.idEmpresa))
+        throw error('La nota de empaque tiene que ser de la misma empresa que los adelantos vinculados.', idNE);
+    if (venta.idTipoComprobante != null && Number(venta.idTipoComprobante) !== Number(primero.tipoFactura))
+        throw error('La nota de empaque tiene que tener el mismo tipo de comprobante que los adelantos vinculados.', idNE);
+
     const totalAdelantos = (filas as any[]).reduce((acc, f) => acc + Number(f.total), 0);
     if (venta.total != null && totalAdelantos > Number(venta.total) * COTA_SANIDAD_TOTAL_NE + 0.01)
         throw error('Los adelantos vinculados superan el total de la nota de empaque.', idNE);

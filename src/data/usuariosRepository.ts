@@ -83,6 +83,25 @@ class UsuariosRepository{
         }
     }
 
+    // Usuarios que pueden figurar como aprobadores de una Nota de Empaque (nov-2026): en la fábrica
+    // las máquinas se comparten, así que el aprobador se elige a mano y no sale de la sesión. El
+    // usuario "admin" no aprueba, por eso queda afuera (ver EsAprobadorValido: misma regla).
+    async AprobadoresSelector(){
+        const connection = await db.getConnection();
+
+        try {
+            const [rows] = await connection.query(
+                "SELECT id, usuario, nombre FROM usuarios WHERE LOWER(usuario) <> 'admin' ORDER BY nombre, usuario"
+            );
+            return rows;
+
+        } catch (error:any) {
+            throw error;
+        } finally{
+            connection.release();
+        }
+    }
+
     async ValidarNombreUsuario(usuario:string){
         const connection = await db.getConnection();
         
