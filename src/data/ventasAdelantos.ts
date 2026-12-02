@@ -160,6 +160,26 @@ export async function ValidarMotivoSinProductos(connection: PoolConnection, vent
         : `El motivo "${motivo}" no existe o está dado de baja. Elegí uno de la lista.`;
 }
 
+// Permiso POR USUARIO para la Factura de adelanto "sin productos o servicios" (2-dic-2026): solo quien tenga
+// usuarios.permiteFacturaSinProductos = 1 (en principio OMAR y GABRIELA, ver migración
+// 20261202200000_usuarios_permite_factura_sin_productos). Se lee de la base en cada emisión, no del token, para que
+// un cambio de permiso valga al instante. El front solo oculta el check: esta es la validación real.
+// Alcance: solo la Factura; la NC X sin productos no queda restringida. Mismo contrato de retorno que
+// ValidarMotivoSinProductos.
+export async function ValidarPermisoSinProductos(connection: PoolConnection, venta: Venta, usuario?: string): Promise<string | null> {
+    if (venta.idProceso !== IdProceso.FACTURA || !EsComprobanteSinProductos(venta)) return null;
+
+    const MENSAJE = 'Tu usuario no tiene permiso para emitir facturas sin productos o servicios.';
+    if (!usuario) return MENSAJE;
+
+    const [rows]: any = await connection.query(
+        "SELECT permiteFacturaSinProductos FROM usuarios WHERE usuario = ? LIMIT 1",
+        [usuario]
+    );
+    const habilitado = Array.isArray(rows) && rows.length > 0 && Number(rows[0].permiteFacturaSinProductos) === 1;
+    return habilitado ? null : MENSAJE;
+}
+
 function error(mensaje: string, idNE?: number): AppError {
     return new AppError(CodigoError.VALIDACION, mensaje, 409, { modulo: 'VentasAdelantos', metodo: 'GuardarAdelantosNE', idNE });
 }

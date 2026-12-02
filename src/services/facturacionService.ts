@@ -441,7 +441,7 @@ class FacturacionService{
         const conexionValidacion = await db.getConnection();
         let errorPresupuesto: string | null;
         try {
-            errorPresupuesto = await VentasRepo.ValidarPresupuestoParaFacturar(conexionValidacion, venta);
+            errorPresupuesto = await VentasRepo.ValidarPresupuestoParaFacturar(conexionValidacion, venta, usuario);
         } finally {
             conexionValidacion.release();
         }

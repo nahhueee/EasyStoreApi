@@ -9,7 +9,7 @@ import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
 import logger from '../log/loggerGeneral';
 import { Cliente } from '../models/Cliente';
-import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos } from './ventasAdelantos';
+import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos, ValidarPermisoSinProductos } from './ventasAdelantos';
 import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, esProcesoSinCargo, esDevolucionSinCargo, ProcesosSinCargo, TIPO_RELACIONADO_OBSEQUIO, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
 import { TipoComprobante } from '../models/objFacturar';
 import { analizarTalle } from '../services/excelConciliacionService';
@@ -1394,7 +1394,8 @@ class VentasRepository{
             ?? await ValidarFacturacionDeNotaEmpaque(connection, venta)
             ?? await ValidarFacturacionDePedido(connection, venta)
             ?? await ValidarNotaCreditoSobreAdelanto(connection, venta)
-            ?? await ValidarMotivoSinProductos(connection, venta);
+            ?? await ValidarMotivoSinProductos(connection, venta)
+            ?? await ValidarPermisoSinProductos(connection, venta, usuario);
         if (errorPresupuesto) {
             connection.release();
             // Se lanza (antes se devolvía el texto con HTTP 200): el front tomaba el string como
@@ -1927,12 +1928,13 @@ class VentasRepository{
     // Desde oct-2026 también valida la facturación desde una Nota de Empaque (el nombre del
     // método se mantiene para no tocar FacturacionService; es el único punto de validación
     // previo a /ventas/emitir).
-    async ValidarPresupuestoParaFacturar(connection: PoolConnection, venta: Venta): Promise<string | null> {
+    async ValidarPresupuestoParaFacturar(connection: PoolConnection, venta: Venta, usuario?: string): Promise<string | null> {
         return (await ValidarFacturacionDePresupuesto(connection, venta))
             ?? (await ValidarFacturacionDeNotaEmpaque(connection, venta))
             ?? (await ValidarFacturacionDePedido(connection, venta))
             ?? (await ValidarNotaCreditoSobreAdelanto(connection, venta))
-            ?? (await ValidarMotivoSinProductos(connection, venta));
+            ?? (await ValidarMotivoSinProductos(connection, venta))
+            ?? (await ValidarPermisoSinProductos(connection, venta, usuario));
     }
 
     // F4.3 - HANDOFF blindaje facturacion y logs. Persiste la venta de un pendiente
