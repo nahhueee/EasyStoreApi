@@ -10,7 +10,7 @@ import { CodigoError } from '../logger/CodigosError';
 import logger from '../log/loggerGeneral';
 import { Cliente } from '../models/Cliente';
 import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos } from './ventasAdelantos';
-import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
+import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
 import { TipoComprobante } from '../models/objFacturar';
 import { analizarTalle } from '../services/excelConciliacionService';
 import { FeEmisionesRepo } from './feEmisionesRepository';
@@ -1184,7 +1184,11 @@ class VentasRepository{
     private async AgregarBody(connection: PoolConnection, venta:Venta, usuario: string, facturando: boolean = !!venta.factura, permitirNegativo: boolean = false): Promise<string> {
         // Entrega sin cargo: validación estructural y campos forzados acá (y no solo en Agregar)
         // para cubrir TODOS los caminos que llegan a AgregarBody, incluso un POST armado a mano.
-        if (venta.idProceso === IdProceso.ENTREGA_SIN_CARGO) NormalizarEntregaSinCargo(venta);
+        if (venta.idProceso === IdProceso.ENTREGA_SIN_CARGO) {
+            NormalizarEntregaSinCargo(venta);
+            // Dic-2026: solo clientes Embajador / Acuerdo. La categoría se lee de la base, no del front.
+            await ValidarCategoriaClienteEntregaSinCargo(connection, venta);
+        }
         // Devolución de entrega: valida contra la ESC (con lock de su fila, dentro de la transacción) y
         // fuerza los campos; ver ValidarYNormalizarDevolucionEntrega.
         if (venta.idProceso === IdProceso.DEVOLUCION_ENTREGA) await ValidarYNormalizarDevolucionEntrega(connection, venta);
@@ -3134,6 +3138,23 @@ function NormalizarEntregaSinCargo(venta: Venta): void {
     venta.ajuste = 0;
     venta.descuento = 0;
     venta.redondeo = 0;
+}
+
+// Entrega sin cargo (dic-2026): solo para clientes categoría EMBAJADOR o ACUERDO / PREMIOS
+// (CATEGORIAS_CON_ENTREGA_SIN_CARGO). La categoría se lee de la base con la misma conexión; lo que manda el
+// front (venta.cliente.idCategoria) no se usa. Se valida solo al emitir: la Devolución de entrega no la
+// revalida, porque hay ESC emitidas antes de esta regla a clientes de otras categorías.
+async function ValidarCategoriaClienteEntregaSinCargo(connection: PoolConnection, venta: Venta): Promise<void> {
+    const rechazar = (mensaje: string): never => {
+        throw new AppError(CodigoError.VALIDACION, mensaje, 400, { modulo: 'VentasRepository', metodo: 'ValidarCategoriaClienteEntregaSinCargo' });
+    };
+
+    if (!venta.cliente?.id) rechazar('La entrega sin cargo necesita un cliente.');
+    const [filas] = await connection.query("SELECT idCategoria FROM clientes WHERE id = ?", [venta.cliente!.id]);
+    const cliente = Array.isArray(filas) ? (filas as any[])[0] : undefined;
+    if (!cliente) rechazar('No se encontró el cliente de la entrega sin cargo.');
+    if (!CATEGORIAS_CON_ENTREGA_SIN_CARGO.includes(Number(cliente.idCategoria)))
+        rechazar('La entrega sin cargo solo se puede emitir a clientes de categoría Embajador o Acuerdo.');
 }
 
 // Devolución de entrega (oct-2026, F3): inversa de la ESC, mismo camino que una NC. Reglas del backend:

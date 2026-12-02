@@ -324,3 +324,15 @@ export enum MotivoEntregaSinCargo {
     EVENTO = "EVENTO",
     OTRO = "OTRO",
 }
+
+/**
+ * Ids de la tabla `categorias_cliente` (son datos, no constantes del sistema: deben coincidir con la base
+ * y con CATEGORIA_CLIENTE del front, venta.constants.ts). La Entrega sin cargo solo se puede emitir a
+ * clientes de estas categorías (dic-2026, ver HANDOFF-obsequio-y-restriccion-esc.md). 12 PRESENTES y
+ * 15 REGALO / SPONSOR quedan afuera a propósito.
+ */
+export const CATEGORIA_CLIENTE = {
+    EMBAJADOR: 3,
+    ACUERDO: 4, // "ACUERDO / PREMIOS"
+} as const;
+export const CATEGORIAS_CON_ENTREGA_SIN_CARGO: readonly number[] = [CATEGORIA_CLIENTE.EMBAJADOR, CATEGORIA_CLIENTE.ACUERDO];
