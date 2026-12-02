@@ -334,6 +334,18 @@ export const SQL_PROCESOS_CON_SALDO = PROCESOS_CON_SALDO.join(', ');
  */
 export const TIPO_RELACIONADO_ENTREGA_SIN_CARGO = 'ENTREGA SIN CARGO';
 
+/**
+ * `tipoRelacionado` de la Devolución de obsequio (proceso 11). Igual que el de la ESC, NO está en TipoRelacionado
+ * a propósito (no debe mutar el estado del obsequio). Coincide con `procesos_venta.descripcion` del proceso 10, así
+ * ObtenerCantidadesAcreditadas* (que filtran por `venta.proceso`) funcionan sin ramas especiales.
+ */
+export const TIPO_RELACIONADO_OBSEQUIO = 'OBSEQUIO';
+
+/** Devolución de entrega (9) o de obsequio (11): movimientos de entrada contra una salida sin cargo. */
+export function esDevolucionSinCargo(idProceso?: number): boolean {
+    return idProceso === IdProceso.DEVOLUCION_ENTREGA || idProceso === IdProceso.DEVOLUCION_OBSEQUIO;
+}
+
 export enum MotivoEntregaSinCargo {
     EMBAJADOR = "EMBAJADOR",
     EVENTO = "EVENTO",

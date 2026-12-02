@@ -10,7 +10,7 @@ import { CodigoError } from '../logger/CodigosError';
 import logger from '../log/loggerGeneral';
 import { Cliente } from '../models/Cliente';
 import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos } from './ventasAdelantos';
-import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, esProcesoSinCargo, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
+import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, esProcesoSinCargo, esDevolucionSinCargo, TIPO_RELACIONADO_OBSEQUIO, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
 import { TipoComprobante } from '../models/objFacturar';
 import { analizarTalle } from '../services/excelConciliacionService';
 import { FeEmisionesRepo } from './feEmisionesRepository';
@@ -1198,7 +1198,7 @@ class VentasRepository{
         }
         // Devolución de entrega: valida contra la ESC (con lock de su fila, dentro de la transacción) y
         // fuerza los campos; ver ValidarYNormalizarDevolucionEntrega.
-        if (venta.idProceso === IdProceso.DEVOLUCION_ENTREGA) await ValidarYNormalizarDevolucionEntrega(connection, venta);
+        if (esDevolucionSinCargo(venta.idProceso)) await ValidarYNormalizarDevolucionEntrega(connection, venta);
         // Nota de Empaque armada desde un Pedido (nov-2026): se valida acá, dentro de la transacción y con
         // lock sobre el Pedido, para que dos NE simultáneas no tomen el mismo Pedido.
         if (venta.idProceso === IdProceso.NOTA_EMPAQUE) {
@@ -1293,7 +1293,7 @@ class VentasRepository{
         const descuentaStockAhora = facturando
             || (venta.idProceso == IdProceso.COTIZACION && venta.estado == EstadoVenta.FINALIZADA)
             || esProcesoSinCargo(venta.idProceso);
-        const esMovimientoDeEntrada = venta.idProceso === IdProceso.NOTA_CREDITO || venta.idProceso === IdProceso.DEVOLUCION_ENTREGA;
+        const esMovimientoDeEntrada = venta.idProceso === IdProceso.NOTA_CREDITO || esDevolucionSinCargo(venta.idProceso);
         if (!permitirNegativo && descuentaStockAhora && !esMovimientoDeEntrada && venta.productos?.length) {
             const origenReserva = await ProductosRepo.ObtenerIdOrigenReserva(connection, venta.nroRelacionado, venta.tipoRelacionado);
             await ProductosRepo.ValidarDisponibleReservas(connection, venta.productos, { excluirVenta: venta.id, origenReserva });
@@ -1333,7 +1333,7 @@ class VentasRepository{
                 // pasar en producción sólo porque nadie facturó un presupuesto todavía.
                 if(element.tipoItem === TipoItemVenta.PRESUPUESTO) continue;
 
-                if(venta.idProceso === IdProceso.NOTA_CREDITO || venta.idProceso === IdProceso.DEVOLUCION_ENTREGA){
+                if(venta.idProceso === IdProceso.NOTA_CREDITO || esDevolucionSinCargo(venta.idProceso)){
                     await ProductosRepo.ActualizarInventario(connection, element, "+");
                 }else{
                     if(facturando || finalizandoCotizacion || entregandoSinCargo)
@@ -3181,7 +3181,9 @@ async function ValidarCategoriaClienteEntregaSinCargo(connection: PoolConnection
         rechazar('La entrega sin cargo solo se puede emitir a clientes de categoría Embajador o Acuerdo.');
 }
 
-// Devolución de entrega (oct-2026, F3): inversa de la ESC, mismo camino que una NC. Reglas del backend:
+// Devolución de entrega (oct-2026, F3) y Devolución de obsequio (dic-2026, F3 del Obsequio): inversa de la ESC /
+// del Obsequio, mismo camino que una NC. El proceso 9 trabaja sobre la ESC (8) y el 11 sobre el Obsequio (10).
+// Reglas del backend:
 //  - Referencia a una ESC existente, Finalizada, del mismo cliente y empresa (la fila de la ESC se
 //    bloquea con FOR UPDATE: dos devoluciones simultáneas no pueden pasar el tope las dos).
 //  - Tope: por producto+tipoItem y por servicio, lo devuelto (acumulado de devoluciones previas
@@ -3194,22 +3196,28 @@ async function ValidarYNormalizarDevolucionEntrega(connection, venta: Venta): Pr
         throw new AppError(CodigoError.VALIDACION, mensaje, 400, { modulo: 'VentasRepository', metodo: 'ValidarYNormalizarDevolucionEntrega' });
     };
 
-    if (venta.tipoRelacionado !== TIPO_RELACIONADO_ENTREGA_SIN_CARGO || !venta.nroRelacionado)
-        rechazar('Una devolución de entrega se emite sobre una entrega sin cargo existente.');
-    if ((venta.pagos ?? []).length > 0) rechazar('Una devolución de entrega no admite pagos.');
-    if (venta.factura) rechazar('Una devolución de entrega no lleva comprobante fiscal.');
+    // Qué se devuelve: la ESC (proceso 9) o el Obsequio (proceso 11). `nombre` se usa solo en los mensajes.
+    const esObsequio = venta.idProceso === IdProceso.DEVOLUCION_OBSEQUIO;
+    const origen = esObsequio
+        ? { idProceso: IdProceso.OBSEQUIO, tipoRelacionado: TIPO_RELACIONADO_OBSEQUIO, devolucion: 'devolución de obsequio', nombre: 'obsequio', idDevolucion: IdProceso.DEVOLUCION_OBSEQUIO }
+        : { idProceso: IdProceso.ENTREGA_SIN_CARGO, tipoRelacionado: TIPO_RELACIONADO_ENTREGA_SIN_CARGO, devolucion: 'devolución de entrega', nombre: 'entrega sin cargo', idDevolucion: IdProceso.DEVOLUCION_ENTREGA };
+
+    if (venta.tipoRelacionado !== origen.tipoRelacionado || !venta.nroRelacionado)
+        rechazar(`Una ${origen.devolucion} se emite sobre ${esObsequio ? 'un' : 'una'} ${origen.nombre} existente.`);
+    if ((venta.pagos ?? []).length > 0) rechazar(`Una ${origen.devolucion} no admite pagos.`);
+    if (venta.factura) rechazar(`Una ${origen.devolucion} no lleva comprobante fiscal.`);
 
     const [filas] = await connection.query(
         "SELECT id, nroProceso, idCliente, idEmpresa, estado, motivoEntrega FROM ventas WHERE nroProceso = ? AND idProceso = ? AND fechaBaja IS NULL FOR UPDATE",
-        [venta.nroRelacionado, IdProceso.ENTREGA_SIN_CARGO]
+        [venta.nroRelacionado, origen.idProceso]
     );
     const esc = Array.isArray(filas) ? filas[0] : undefined;
-    if (!esc) rechazar(`No se encontró la entrega sin cargo Nro ${venta.nroRelacionado}.`);
-    if (esc.estado !== EstadoVenta.FINALIZADA) rechazar(`La entrega sin cargo Nro ${venta.nroRelacionado} está ${esc.estado}: no admite devoluciones.`);
+    if (!esc) rechazar(`No se encontró ${esObsequio ? 'el' : 'la'} ${origen.nombre} Nro ${venta.nroRelacionado}.`);
+    if (esc.estado !== EstadoVenta.FINALIZADA) rechazar(`${esObsequio ? 'El' : 'La'} ${origen.nombre} Nro ${venta.nroRelacionado} está ${esc.estado}: no admite devoluciones.`);
     if (Number(esc.idCliente) !== Number(venta.cliente?.id))
-        rechazar(`El cliente no coincide con el de la entrega sin cargo Nro ${venta.nroRelacionado}.`);
+        rechazar(`El cliente no coincide con el ${esObsequio ? 'del' : 'de la'} ${origen.nombre} Nro ${venta.nroRelacionado}.`);
     if (Number(esc.idEmpresa) !== Number(venta.idEmpresa))
-        rechazar(`La empresa no coincide con la de la entrega sin cargo Nro ${venta.nroRelacionado}.`);
+        rechazar(`La empresa no coincide con la ${esObsequio ? 'del' : 'de la'} ${origen.nombre} Nro ${venta.nroRelacionado}.`);
 
     const clave = (id: any, tipoItem: any) => `${id}|${tipoItem ?? ''}`;
     const sumar = (mapa: Map<string, number>, k: string, cant: any) => mapa.set(k, (mapa.get(k) ?? 0) + (Number(cant) || 0));
@@ -3224,7 +3232,7 @@ async function ValidarYNormalizarDevolucionEntrega(connection, venta: Venta): Pr
     for (const r of servsEsc as any[]) entregadoServ.set(Number(r.idServicio), Number(r.cantidad) || 0);
 
     const previas = await ObtenerCantidadesAcreditadasPorTipo(
-        connection, esc.nroProceso, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, [TipoComprobante.COTIZACION], IdProceso.DEVOLUCION_ENTREGA);
+        connection, esc.nroProceso, origen.tipoRelacionado, [TipoComprobante.COTIZACION], origen.idDevolucion);
     const devuelto = new Map<string, number>();
     for (const p of previas.productos ?? []) sumar(devuelto, clave(p.idProducto, p.tipoItem), p.cantidad);
     const devueltoServ = new Map<number, number>();
@@ -3236,24 +3244,24 @@ async function ValidarYNormalizarDevolucionEntrega(connection, venta: Venta): Pr
     for (const sv of venta.servicios ?? []) ahoraServ.set(Number(sv.idServicio), (ahoraServ.get(Number(sv.idServicio)) ?? 0) + (Number(sv.cantidad) || 0));
 
     const hayItems = [...ahora.values(), ...ahoraServ.values()].some(c => c > 0);
-    if (!hayItems) rechazar('La devolución de entrega no tiene ítems para devolver.');
+    if (!hayItems) rechazar(`La ${origen.devolucion} no tiene ítems para devolver.`);
 
     const EPS = 0.0001;
     for (const [k, cant] of ahora) {
         if (cant <= 0) continue;
         const max = entregado.get(k);
-        if (max === undefined) rechazar('La devolución incluye un producto que no figura en la entrega sin cargo.');
+        if (max === undefined) rechazar(`La devolución incluye un producto que no figura ${esObsequio ? 'en el' : 'en la'} ${origen.nombre}.`);
         const disponible = (max as number) - (devuelto.get(k) ?? 0);
         if (cant > disponible + EPS)
-            rechazar(`La cantidad a devolver supera lo entregado y no devuelto de la entrega sin cargo Nro ${venta.nroRelacionado} (disponible: ${disponible}, a devolver: ${cant}).`);
+            rechazar(`La cantidad a devolver supera lo entregado y no devuelto ${esObsequio ? 'del' : 'de la'} ${origen.nombre} Nro ${venta.nroRelacionado} (disponible: ${disponible}, a devolver: ${cant}).`);
     }
     for (const [id, cant] of ahoraServ) {
         if (cant <= 0) continue;
         const max = entregadoServ.get(id);
-        if (max === undefined) rechazar('La devolución incluye un servicio que no figura en la entrega sin cargo.');
+        if (max === undefined) rechazar(`La devolución incluye un servicio que no figura ${esObsequio ? 'en el' : 'en la'} ${origen.nombre}.`);
         const disponible = (max as number) - (devueltoServ.get(id) ?? 0);
         if (cant > disponible + EPS)
-            rechazar(`La cantidad de servicios a devolver supera lo entregado y no devuelto de la entrega sin cargo Nro ${venta.nroRelacionado}.`);
+            rechazar(`La cantidad de servicios a devolver supera lo entregado y no devuelto ${esObsequio ? 'del' : 'de la'} ${origen.nombre} Nro ${venta.nroRelacionado}.`);
     }
 
     venta.idTipoComprobante = TipoComprobante.COTIZACION; // 99
