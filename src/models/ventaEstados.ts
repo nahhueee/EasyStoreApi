@@ -342,6 +342,16 @@ export const TIPO_RELACIONADO_ENTREGA_SIN_CARGO = 'ENTREGA SIN CARGO';
 export const TIPO_RELACIONADO_OBSEQUIO = 'OBSEQUIO';
 
 /** Devolución de entrega (9) o de obsequio (11): movimientos de entrada contra una salida sin cargo. */
+/**
+ * Par de procesos de un circuito sin cargo (F4). 'obsequio' -> 10/11; cualquier otro valor
+ * (incluido undefined) -> Entrega sin cargo 8/9, para que quien no manda tipo siga igual que antes.
+ */
+export function ProcesosSinCargo(tipo?: string) {
+    return tipo === 'obsequio'
+        ? { emision: IdProceso.OBSEQUIO, devolucion: IdProceso.DEVOLUCION_OBSEQUIO, tipoRelacionado: TIPO_RELACIONADO_OBSEQUIO }
+        : { emision: IdProceso.ENTREGA_SIN_CARGO, devolucion: IdProceso.DEVOLUCION_ENTREGA, tipoRelacionado: TIPO_RELACIONADO_ENTREGA_SIN_CARGO };
+}
+
 export function esDevolucionSinCargo(idProceso?: number): boolean {
     return idProceso === IdProceso.DEVOLUCION_ENTREGA || idProceso === IdProceso.DEVOLUCION_OBSEQUIO;
 }

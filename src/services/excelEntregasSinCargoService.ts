@@ -14,7 +14,10 @@ const moment = require('moment');
  * informes con costo).
  */
 
-const ID_DEVOLUCION = 9;
+// F4: el mismo export sirve a Obsequio (10/11). Cambian los rótulos, no hay motivo (el resumen
+// agrupa solo por cliente) y el detalle trae la observación.
+const ID_DEVOLUCION_ESC = 9;
+const ID_DEVOLUCION_OBSEQUIO = 11;
 
 const MOTIVOS: Record<string, string> = { EMBAJADOR: 'Embajador', EVENTO: 'Evento', OTRO: 'Otro' };
 const motivoTexto = (m: any) => (m ? (MOTIVOS[m] ?? String(m)) : '(sin motivo)');
@@ -22,8 +25,10 @@ const aFecha = (v: any): Date | null => (v ? moment.utc(v).startOf('day').toDate
 const FMT_IMPORTE = '#,##0.00;-#,##0.00';
 const FMT_CANT = '#,##0;-#,##0';
 
-export async function crearExcelEntregasSinCargo(lineasSinOrden: any[], puedeVerCosto: boolean) {
+export async function crearExcelEntregasSinCargo(lineasSinOrden: any[], puedeVerCosto: boolean, tipo: 'esc' | 'obsequio' = 'esc') {
   const workbook = new ExcelJS.Workbook();
+  const esObsequio = tipo === 'obsequio';
+  const idDevolucion = esObsequio ? ID_DEVOLUCION_OBSEQUIO : ID_DEVOLUCION_ESC;
 
   // El repo devuelve prendas y servicios por separado: se ordena por documento (y prendas antes
   // que servicios dentro de cada uno).
@@ -38,7 +43,7 @@ export async function crearExcelEntregasSinCargo(lineasSinOrden: any[], puedeVer
   const resumen = new Map<string, any>();
   const docsVistos = new Set<string>();
   lineas.forEach(l => {
-    const motivo = motivoTexto(l.motivoEntrega);
+    const motivo = esObsequio ? '' : motivoTexto(l.motivoEntrega);
     const clave = `${l.cliente ?? ''}|${motivo}`;
     let r = resumen.get(clave);
     if (!r) {
@@ -51,7 +56,7 @@ export async function crearExcelEntregasSinCargo(lineasSinOrden: any[], puedeVer
     }
     const cant = Number(l.cantidad) || 0;
     const total = Number(l.total) || 0;
-    const esDevolucion = Number(l.idProceso) === ID_DEVOLUCION;
+    const esDevolucion = Number(l.idProceso) === idDevolucion;
 
     const docKey = `${clave}|${l.idVenta}`;
     if (!docsVistos.has(docKey)) {
@@ -71,9 +76,9 @@ export async function crearExcelEntregasSinCargo(lineasSinOrden: any[], puedeVer
   const sheet1 = workbook.addWorksheet('Resumen');
   const cols1: Partial<ExcelJS.Column>[] = [
     { header: 'Cliente', key: 'cliente', width: 32 },
-    { header: 'Motivo', key: 'motivo', width: 14 },
-    { header: 'Entregas', key: 'entregas', width: 10 },
-    { header: 'Devoluciones', key: 'devoluciones', width: 14 },
+    ...(esObsequio ? [] : [{ header: 'Motivo', key: 'motivo', width: 14 }]),
+    { header: esObsequio ? 'Obsequios' : 'Entregas', key: 'entregas', width: 10 },
+    { header: esObsequio ? 'Reversiones' : 'Devoluciones', key: 'devoluciones', width: 14 },
     { header: 'Unidades entregadas', key: 'uEntregadas', width: 20 },
     { header: 'Unidades devueltas', key: 'uDevueltas', width: 19 },
     { header: 'Unidades netas', key: 'uNetas', width: 16 },
@@ -112,9 +117,9 @@ export async function crearExcelEntregasSinCargo(lineasSinOrden: any[], puedeVer
     { header: 'Fecha', key: 'fecha', width: 12 },
     { header: 'Comprobante', key: 'comprobante', width: 22 },
     { header: 'Número', key: 'nroProceso', width: 10 },
-    { header: 'Entrega relacionada', key: 'relacionada', width: 24 },
+    { header: esObsequio ? 'Obsequio relacionado' : 'Entrega relacionada', key: 'relacionada', width: 24 },
     { header: 'Cliente', key: 'cliente', width: 32 },
-    { header: 'Motivo', key: 'motivo', width: 14 },
+    esObsequio ? { header: 'Observación', key: 'observacion', width: 40 } : { header: 'Motivo', key: 'motivo', width: 14 },
     { header: 'Tipo', key: 'tipoItem', width: 14 },
     { header: 'Código', key: 'codigo', width: 14 },
     { header: 'Artículo', key: 'articulo', width: 36 },
@@ -130,15 +135,18 @@ export async function crearExcelEntregasSinCargo(lineasSinOrden: any[], puedeVer
 
   lineas.forEach(l => {
     const cant = Number(l.cantidad) || 0;
-    const esDev = Number(l.idProceso) === ID_DEVOLUCION;
+    const esDev = Number(l.idProceso) === idDevolucion;
     const sinDato = l.tipoItem === 'Servicio' ? 'n/a' : 'sin costo';
     const fila = sheet2.addRow({
       fecha: aFecha(l.fecha),
-      comprobante: esDev ? 'Devolución de entrega' : 'Entrega sin cargo',
+      comprobante: esObsequio
+        ? (esDev ? 'Reversión de obsequio' : 'Obsequio')
+        : (esDev ? 'Devolución de entrega' : 'Entrega sin cargo'),
       nroProceso: Number(l.nroProceso),
-      relacionada: esDev && l.nroRelacionado ? `Entrega sin cargo ${l.nroRelacionado}` : '',
+      relacionada: esDev && l.nroRelacionado ? `${esObsequio ? 'Obsequio' : 'Entrega sin cargo'} ${l.nroRelacionado}` : '',
       cliente: l.cliente,
       motivo: motivoTexto(l.motivoEntrega),
+      observacion: l.observacion ?? '',
       tipoItem: l.tipoItem,
       codigo: l.codigo ?? '',
       articulo: l.articulo,

@@ -10,7 +10,7 @@ import { CodigoError } from '../logger/CodigosError';
 import logger from '../log/loggerGeneral';
 import { Cliente } from '../models/Cliente';
 import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos } from './ventasAdelantos';
-import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, esProcesoSinCargo, esDevolucionSinCargo, TIPO_RELACIONADO_OBSEQUIO, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
+import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, esProcesoSinCargo, esDevolucionSinCargo, ProcesosSinCargo, TIPO_RELACIONADO_OBSEQUIO, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
 import { TipoComprobante } from '../models/objFacturar';
 import { analizarTalle } from '../services/excelConciliacionService';
 import { FeEmisionesRepo } from './feEmisionesRepository';
@@ -611,7 +611,8 @@ class VentasRepository{
     // Entregas sin cargo (8, en positivo) y sus Devoluciones (9, en negativo) para ver el neto.
     // Filtros: los de la pantalla de Facturacion (fechas + cliente). Sin filtro por motivo.
     private FiltroEntregasSinCargo(filtros:any):string {
-        let filtro = ` AND v.idProceso IN (${IdProceso.ENTREGA_SIN_CARGO}, ${IdProceso.DEVOLUCION_ENTREGA})`;
+        const p = ProcesosSinCargo(filtros?.tipo);
+        let filtro = ` AND v.idProceso IN (${p.emision}, ${p.devolucion})`;
         const idCliente = Number(filtros?.cliente) || 0;
         if(idCliente != 0) filtro += ` AND v.idCliente = ${idCliente}`;
         if (filtros?.fechas?.length === 2 && filtros.fechas[0] && filtros.fechas[1]) {
@@ -631,7 +632,8 @@ class VentasRepository{
         const connection = await db.getConnection();
         try {
             const filtro = this.FiltroEntregasSinCargo(filtros);
-            const signo = `IF(v.idProceso = ${IdProceso.DEVOLUCION_ENTREGA}, -1, 1)`;
+            const p = ProcesosSinCargo(filtros?.tipo);
+            const signo = `IF(v.idProceso = ${p.devolucion}, -1, 1)`;
 
             const queryProductos = `
             SELECT
@@ -643,6 +645,7 @@ class VentasRepository{
                 v.hora,
                 c.nombre AS cliente,
                 v.motivoEntrega,
+                v.observacion,
                 vp.id AS idLinea,
                 IF(vp.tipoItem = '${TipoItemVenta.CATALOGO}', 'Prenda', 'No catalogado') AS tipoItem,
                 prod.codigo AS codigo,
@@ -650,11 +653,11 @@ class VentasRepository{
                 vp.cantidad * ${signo} AS cantidad,
                 vp.precio AS precio,
                 vp.total * ${signo} AS total,
-                IF(v.idProceso = ${IdProceso.DEVOLUCION_ENTREGA},
+                IF(v.idProceso = ${p.devolucion},
                     (SELECT SUM(e.costoUnitario * e.cantidad) / SUM(e.cantidad)
                        FROM ventas_productos e
                        INNER JOIN ventas esc ON esc.id = e.idVenta
-                            AND esc.idProceso = ${IdProceso.ENTREGA_SIN_CARGO}
+                            AND esc.idProceso = ${p.emision}
                             AND esc.nroProceso = v.nroRelacionado
                             AND esc.fechaBaja IS NULL
                       WHERE e.idProducto = vp.idProducto AND e.tipoItem = vp.tipoItem
@@ -681,6 +684,7 @@ class VentasRepository{
                 v.hora,
                 c.nombre AS cliente,
                 v.motivoEntrega,
+                v.observacion,
                 vs.id AS idLinea,
                 'Servicio' AS tipoItem,
                 s.codigo AS codigo,
@@ -2155,14 +2159,15 @@ function OrdenVentasSql(orden: any, direccion: any): string {
 // producto porque ValidarYNormalizarDevolucionEntrega ya impide devolver más de lo entregado por
 // ítem. Las devoluciones se cuentan sin importar su fecha (pueden caer fuera del rango filtrado).
 // El estado de la ESC no sirve para esto: queda "Finalizada" aunque se devuelva todo.
-function FiltroConSaldoPorDevolverSql(): string {
+function FiltroConSaldoPorDevolverSql(tipo?: string): string {
+    const p = ProcesosSinCargo(tipo);
     const devueltoDe = (tabla: string) => `
         SELECT SUM(dl.cantidad) FROM ventas d
             INNER JOIN ${tabla} dl ON dl.idVenta = d.id
-        WHERE d.idProceso = ${IdProceso.DEVOLUCION_ENTREGA} AND d.fechaBaja IS NULL
-            AND d.tipoRelacionado = '${TIPO_RELACIONADO_ENTREGA_SIN_CARGO}'
+        WHERE d.idProceso = ${p.devolucion} AND d.fechaBaja IS NULL
+            AND d.tipoRelacionado = '${p.tipoRelacionado}'
             AND d.nroRelacionado = v.nroProceso AND d.idCliente = v.idCliente`;
-    return ` AND v.idProceso = ${IdProceso.ENTREGA_SIN_CARGO} AND (
+    return ` AND v.idProceso = ${p.emision} AND (
         IFNULL((SELECT SUM(el.cantidad) FROM ventas_productos el WHERE el.idVenta = v.id), 0)
         + IFNULL((SELECT SUM(es.cantidad) FROM ventas_servicios es WHERE es.idVenta = v.id), 0)
         - IFNULL((${devueltoDe('ventas_productos')}), 0)
@@ -2226,7 +2231,7 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<string>{
         // Solo documentos abiertos (nov-2026, atajo "Entregas de esta semana"): excluye los ya cerrados/usados.
         if (filtros.soloPendientes)
             filtro += ` AND v.estado NOT IN (${ESTADOS_PRE_CERRADOS.map(e => `'${e}'`).join(', ')})`;
-        if (filtros.conSaldoPorDevolver) filtro += FiltroConSaldoPorDevolverSql();
+        if (filtros.conSaldoPorDevolver) filtro += FiltroConSaldoPorDevolverSql(filtros.tipo);
 
         if (filtros.fechas?.length === 2 && filtros.fechas[0] && filtros.fechas[1]) {
             const desde = moment.utc(filtros.fechas[0]).format('YYYY-MM-DD');
