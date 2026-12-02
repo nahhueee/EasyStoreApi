@@ -12,6 +12,10 @@ export enum IdProceso {
     NOTA_EMPAQUE = 7,
     ENTREGA_SIN_CARGO = 8,
     DEVOLUCION_ENTREGA = 9,
+    // Obsequio (dic-2026): sale de mercadería sin cargo a cualquier cliente, proceso aparte de la ESC
+    // para llevar un control más estricto. Ver HANDOFF-obsequio-y-restriccion-esc.md (D10-D18).
+    OBSEQUIO = 10,
+    DEVOLUCION_OBSEQUIO = 11,
 }
 
 /**
@@ -127,7 +131,18 @@ export function esProcesoDeCierre(idProceso?: number): boolean {
  * vencimiento (por eso esProcesoDeCierre, que usa ObtenerFechaVencimiento, no la incluye).
  */
 export function cierraRelacionado(idProceso?: number): boolean {
-    return esProcesoDeCierre(idProceso) || idProceso === IdProceso.ENTREGA_SIN_CARGO;
+    return esProcesoDeCierre(idProceso) || esProcesoSinCargo(idProceso);
+}
+
+/**
+ * Procesos de salida de mercadería SIN cargo (ESC y Obsequio): descuentan stock, no generan deuda ni
+ * cobro, usan comprobante 99 y quedan fuera de saldos/Fondos/estadísticas (no están en PROCESOS_CON_SALDO).
+ * Las devoluciones (9 y 11) NO van acá: son movimientos de entrada.
+ */
+export const PROCESOS_SIN_CARGO: readonly number[] = [IdProceso.ENTREGA_SIN_CARGO, IdProceso.OBSEQUIO];
+
+export function esProcesoSinCargo(idProceso?: number): boolean {
+    return idProceso !== undefined && PROCESOS_SIN_CARGO.includes(idProceso);
 }
 
 /**
