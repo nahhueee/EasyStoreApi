@@ -2,6 +2,7 @@ import moment from 'moment';
 import db from '../db';
 import { OrdenIngreso, ProductoOrden } from '../models/OrdenIngreso';
 import { ProductosRepo } from './productosRepository';
+import logger from '../log/loggerGeneral';
 
 class OrdenIngresoRepository{
 
@@ -10,23 +11,34 @@ class OrdenIngresoRepository{
         const connection = await db.getConnection();
         
         try {
-            //Obtengo la query segun los filtros
-            let queryRegistros = await ObtenerQuery(filtros,false);
-            let queryTotal = await ObtenerQuery(filtros,true);
+            //Obtengo las queries (con sus parametros) segun los filtros
+            const qRegistros = ObtenerQuery(filtros,false);
+            const qTotal = ObtenerQuery(filtros,true);
 
             //Obtengo la lista de registros y el total
-            const [rows] = await connection.query(queryRegistros);
-            const resultado = await connection.query(queryTotal);
+            const [rows] = await connection.query(qRegistros.sql, qRegistros.params);
+            const resultado: any = await connection.query(qTotal.sql, qTotal.params);
             const ordenes:OrdenIngreso[] = [];
                        
             if (Array.isArray(rows)) {
                 for (let i = 0; i < rows.length; i++) { 
                     const row = rows[i];
-                    ordenes.push(await this.CompletarObjeto(connection, row));
+                    const orden = await this.CompletarObjeto(connection, row);
+
+                    //Chequeo de paridad: el estado calculado en SQL (el que filtra) debe coincidir
+                    //con el derivado en Node (el que se muestra). Si difieren, se deja registro.
+                    if (row['estadoCalc'] && row['estadoCalc'] !== orden.estado) {
+                        logger.warn(`Orden de ingreso ${orden.id}: estado SQL '${row['estadoCalc']}' distinto al estado Node '${orden.estado}'`);
+                    }
+                    ordenes.push(orden);
                 }
             }
 
-            return {total:resultado[0][0].total, registros:ordenes};
+            return {
+                total: resultado[0][0].total,
+                totalPendiente: Number(resultado[0][0].totalPendiente) || 0,
+                registros: ordenes
+            };
 
         } catch (error:any) {
             throw error;
@@ -39,8 +51,10 @@ class OrdenIngresoRepository{
         const connection = await db.getConnection();
         
         try {
-            let consulta = await ObtenerQuery({id: idOrden},false);
-            const rows = await connection.query(consulta);
+            const consulta = " SELECT oi.*, " +
+                             " (SELECT r.fecha FROM recepciones r WHERE r.idOrden = oi.id ORDER BY r.fecha DESC LIMIT 1) as actualizacion " +
+                             " FROM ordenes_ingreso oi WHERE oi.id = ? ";
+            const rows = await connection.query(consulta, [idOrden]);
            
             return await this.CompletarObjeto(connection, rows[0][0], true);
         } catch (error:any) {
@@ -61,6 +75,16 @@ class OrdenIngresoRepository{
         orden.alta = row['alta'];
         orden.baja = row['baja'];
         orden.actualizacion = orden.baja ? row['baja'] : row['actualizacion'];
+
+        //Resumen para el listado (solo viene en la query del listado)
+        if (row['unidadesPedidas'] !== undefined) {
+            orden.articulo = row['articulo'] ?? '';
+            orden.cantArticulos = Number(row['cantArticulos']) || 0;
+            orden.cantItems = Number(row['cantItems']) || 0;
+            orden.unidadesPedidas = Number(row['unidadesPedidas']) || 0;
+            orden.unidadesRecibidas = Number(row['unidadesRecibidas']) || 0;
+            orden.unidadesPendientes = Number(row['unidadesPendientes']) || 0;
+        }
        
         const resultadoProductos = await ObtenerProductosOrden(connection, row['id'], unico);
         orden.productos = resultadoProductos.productos;
@@ -528,61 +552,152 @@ class OrdenIngresoRepository{
     }
 }
 
-async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<string>{
-    try {
-        //#region VARIABLES
-        let query:string;
-        let filtro:string = "";
-        let paginado:string = "";
-    
-        let count:string = "";
-        let endCount:string = "";
-        //#endregion
+const ESTADOS_ORDEN = ['Nueva', 'Pendiente', 'Finalizada', 'Incompleta', 'Anulada'];
 
-        // #region FILTROS
-        if(filtros.id && filtros.id != 0){
-            filtro += " AND oi.id = " + filtros.id;
-        }
-        if(filtros.nroOrden && filtros.nroOrden != 0){
-            filtro += " AND oi.id = " + filtros.nroOrden;
-        }
+// Arma la query del listado. El estado de la orden se calcula en SQL con la MISMA regla que
+// ObtenerProductosOrden (estado por item -> estado de la orden), asi se puede filtrar y paginar
+// por estado. Las unidades pendientes usan la misma formula por talle que el stock proyectado:
+// GREATEST(pedido - recibido - baja, 0).
+// Devuelve la query con sus parametros (nada se concatena desde los filtros).
+function ObtenerQuery(filtros:any, esTotal:boolean): {sql:string, params:any[]} {
+    const params:any[] = [];
+    const paramsWhere:any[] = [];
+    let filtro:string = "";
 
-        if(filtros.nroCorte && filtros.nroCorte != 0){
-            filtro += " AND oi.corte = " + filtros.nroCorte;
-        }
-        if(filtros.estado && filtros.estado != ''){
-            filtro += " AND oi.estado = '" + filtros.estado + "'";
-        }
-        // #endregion
-
-        if (esTotal)
-        {//Si esTotal agregamos para obtener un total de la consulta
-            count = "SELECT COUNT(*) AS total FROM ( ";
-            endCount = " ) as subquery";
-        }
-        else
-        {//De lo contrario paginamos
-            if (filtros.tamanioPagina != null)
-                paginado = " LIMIT " + filtros.tamanioPagina + " OFFSET " + ((filtros.pagina - 1) * filtros.tamanioPagina);
-        }
-            
-        //Arma la Query con el paginado y los filtros correspondientes
-        query = 
-            count +
-            " SELECT oi.*, " +
-            " (SELECT r.fecha FROM recepciones r WHERE r.idOrden = oi.id ORDER BY r.fecha DESC LIMIT 1) as actualizacion " +
-            " FROM ordenes_ingreso oi " +
-            " WHERE 1 = 1 " +
-            filtro +
-            " ORDER BY oi.id DESC " +
-            paginado +
-            endCount;
-
-        return query;
-            
-    } catch (error) {
-        throw error; 
+    //#region ARTICULO (nombre, codigo o codigo de barras)
+    const articulo:string = (filtros.articulo ?? '').toString().trim();
+    let coincide:string = "1";
+    if (articulo !== '') {
+        const like = '%' + articulo.replace(/[\\%_]/g, '\\$&') + '%';
+        coincide = "(p.nombre LIKE ? OR p.codigo LIKE ? OR EXISTS (SELECT 1 FROM talles_producto tpb WHERE tpb.idProducto = p.id AND tpb.codigo_barra = ?))";
+        params.push(like, like, articulo);
+        filtro += " AND q.hayCoincide > 0";
     }
+    //#endregion
+
+    //#region FILTROS
+    const nroOrden = Number(filtros.nroOrden);
+    if (nroOrden > 0) {
+        filtro += " AND q.id = ?";
+        paramsWhere.push(nroOrden);
+    }
+
+    const nroCorte = Number(filtros.nroCorte);
+    if (nroCorte > 0) {
+        filtro += " AND q.corte = ?";
+        paramsWhere.push(nroCorte);
+    }
+
+    // Estado: vacio o 'Activas' (por defecto) = Nueva + Pendiente. 'Todas' no filtra.
+    const estado:string = (filtros.estado ?? '').toString().trim();
+    if (estado === 'Todas') {
+        // sin filtro de estado
+    } else if (ESTADOS_ORDEN.includes(estado)) {
+        filtro += " AND q.estadoCalc = ?";
+        paramsWhere.push(estado);
+    } else {
+        filtro += " AND q.estadoCalc IN ('Nueva','Pendiente')";
+    }
+    //#endregion
+
+    const inner = `
+        SELECT oi.id, oi.idProveedor, oi.corte, oi.fecha, oi.observaciones, oi.usuario, oi.alta, oi.baja,
+               (SELECT r.fecha FROM recepciones r WHERE r.idOrden = oi.id ORDER BY r.fecha DESC LIMIT 1) AS actualizacion,
+               ec.articulo, ec.cantArticulos, ec.cantItems,
+               IFNULL(ec.hayCoincide, 0) AS hayCoincide,
+               IFNULL(ec.unidadesPedidas, 0) AS unidadesPedidas,
+               IFNULL(ec.unidadesRecibidas, 0) AS unidadesRecibidas,
+               IF(oi.baja IS NOT NULL, 0, IFNULL(ec.unidadesPendientes, 0)) AS unidadesPendientes,
+               CASE
+                   WHEN oi.baja IS NOT NULL THEN 'Anulada'
+                   WHEN IFNULL(ec.hayPend, 0) > 0 THEN IF(IFNULL(ec.hayIng, 0) > 0 OR IFNULL(ec.hayInc, 0) > 0, 'Pendiente', 'Nueva')
+                   WHEN IFNULL(ec.hayInc, 0) > 0 THEN 'Incompleta'
+                   ELSE 'Finalizada'
+               END AS estadoCalc
+        FROM ordenes_ingreso oi
+        LEFT JOIN (
+            -- Nivel 3: resumen por orden
+            SELECT pp.idOrden,
+                   MIN(pp.nombre) AS articulo,
+                   COUNT(DISTINCT pp.nombre) AS cantArticulos,
+                   COUNT(*) AS cantItems,
+                   SUM(pp.coincide) AS hayCoincide,
+                   SUM(pp.est IN ('Pendiente','Parcial')) AS hayPend,
+                   SUM(pp.est = 'Ingresado') AS hayIng,
+                   SUM(pp.est = 'Incompleto') AS hayInc,
+                   SUM(IF(pp.coincide = 1, pp.pedido, 0)) AS unidadesPedidas,
+                   SUM(IF(pp.coincide = 1, pp.recibido, 0)) AS unidadesRecibidas,
+                   SUM(IF(pp.coincide = 1, pp.pendiente, 0)) AS unidadesPendientes
+            FROM (
+                -- Nivel 2: estado por item (producto de la orden)
+                SELECT x.idOrden, x.idProducto,
+                       MIN(x.nombre) AS nombre,
+                       MAX(x.coincide) AS coincide,
+                       SUM(x.ped) AS pedido,
+                       SUM(x.rec) AS recibido,
+                       SUM(GREATEST(x.ped - x.rec - x.baj, 0)) AS pendiente,
+                       CASE
+                           WHEN MAX(x.tieneBaja) = 1 THEN 'Incompleto'
+                           WHEN SUM(x.rec) = 0 THEN 'Pendiente'
+                           WHEN SUM(x.rec) < SUM(GREATEST(x.ped - x.baj, 0)) THEN 'Parcial'
+                           ELSE 'Ingresado'
+                       END AS est
+                FROM (
+                    -- Nivel 1: una fila por item y talle (t1..t10) con pedido, recibido y baja
+                    SELECT op.idOrden, op.idProducto, n.t,
+                           p.nombre AS nombre,
+                           ${coincide} AS coincide,
+                           IFNULL(CAST(ELT(n.t, op.t1, op.t2, op.t3, op.t4, op.t5, op.t6, op.t7, op.t8, op.t9, op.t10) AS SIGNED), 0) AS ped,
+                           IFNULL(rc.cant, 0) AS rec,
+                           IFNULL(CAST(ELT(n.t, bj.t1, bj.t2, bj.t3, bj.t4, bj.t5, bj.t6, bj.t7, bj.t8, bj.t9, bj.t10) AS SIGNED), 0) AS baj,
+                           IF(bj.idOrden IS NULL, 0, 1) AS tieneBaja
+                    FROM ordenes_productos op
+                    INNER JOIN productos p ON p.id = op.idProducto
+                    INNER JOIN colores c ON c.id = p.idColor
+                    CROSS JOIN (SELECT 1 AS t UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5
+                                UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9 UNION ALL SELECT 10) n
+                    LEFT JOIN (
+                        SELECT r.idOrden, rt.idProducto, rt.talle, SUM(rt.cantidad) AS cant
+                        FROM recepciones_talles_producto rt
+                        INNER JOIN recepciones r ON r.id = rt.idRecepcion
+                        GROUP BY r.idOrden, rt.idProducto, rt.talle
+                    ) rc ON rc.idOrden = op.idOrden AND rc.idProducto = op.idProducto AND rc.talle = CONCAT('t', n.t)
+                    LEFT JOIN (
+                        SELECT idOrden, idProducto,
+                               SUM(t1) AS t1, SUM(t2) AS t2, SUM(t3) AS t3, SUM(t4) AS t4, SUM(t5) AS t5,
+                               SUM(t6) AS t6, SUM(t7) AS t7, SUM(t8) AS t8, SUM(t9) AS t9, SUM(t10) AS t10
+                        FROM ordenes_productos_bajas
+                        GROUP BY idOrden, idProducto
+                    ) bj ON bj.idOrden = op.idOrden AND bj.idProducto = op.idProducto
+                ) x
+                GROUP BY x.idOrden, x.idProducto
+            ) pp
+            GROUP BY pp.idOrden
+        ) ec ON ec.idOrden = oi.id`;
+
+    if (esTotal) {
+        //Total de ordenes y total de unidades pendientes del conjunto filtrado
+        return {
+            sql: " SELECT COUNT(*) AS total, IFNULL(SUM(q.unidadesPendientes), 0) AS totalPendiente " +
+                 " FROM ( " + inner + " ) q WHERE 1 = 1 " + filtro,
+            params: [...params, ...paramsWhere]
+        };
+    }
+
+    //Paginado
+    let paginado:string = "";
+    const paramsPaginado:any[] = [];
+    if (filtros.tamanioPagina != null) {
+        const tamanio = Math.max(1, Math.floor(Number(filtros.tamanioPagina)) || 10);
+        const pagina = Math.max(1, Math.floor(Number(filtros.pagina)) || 1);
+        paginado = " LIMIT ? OFFSET ? ";
+        paramsPaginado.push(tamanio, (pagina - 1) * tamanio);
+    }
+
+    return {
+        sql: " SELECT q.* FROM ( " + inner + " ) q WHERE 1 = 1 " + filtro + " ORDER BY q.id DESC " + paginado,
+        params: [...params, ...paramsWhere, ...paramsPaginado]
+    };
 }
 
 //#region DETALLE ORDEN
