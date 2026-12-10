@@ -16,10 +16,28 @@ import { PoolConnection } from 'mysql2/promise';
 import { Venta } from '../models/Venta';
 import { FacturaVenta } from '../models/FacturaVenta';
 import { EstadoEmision } from '../models/EstadoEmision';
+import { IdProceso } from '../models/ventaEstados';
 const QRCode = require('qrcode');
 
 const afipInstances: Record<string, any> = {};
 
+
+// Procesos que pueden salir con un comprobante fiscal (A/B/C y sus notas) por /ventas/emitir. Cualquier otro
+// proceso (Cotización, Presupuesto, Pedido, Nota de Empaque, entregas sin cargo) es interno: no pasa por ARCA.
+// El proceso lo manda el front por separado del comprobante, así que el backend es quien sostiene la regla.
+const PROCESOS_CON_COMPROBANTE_FISCAL: number[] = [IdProceso.FACTURA, IdProceso.NOTA_CREDITO, IdProceso.NOTA_DEBITO];
+const COMPROBANTES_INTERNOS: number[] = [TipoComprobante.COTIZACION, TipoComprobante.NC_X, TipoComprobante.ND_X];
+
+function ValidarCoherenciaProcesoComprobante(venta: Venta, objFactura: ObjFacturar): string | null {
+    const tipo = objFactura.tipoComprobante;
+    if (tipo == null || COMPROBANTES_INTERNOS.includes(tipo)) return null;
+
+    if (venta.idProceso == null || !PROCESOS_CON_COMPROBANTE_FISCAL.includes(venta.idProceso)) {
+        return 'El comprobante fiscal elegido no corresponde al proceso de la venta (por ejemplo, Cotización con Factura). ' +
+               'Revisá el proceso y el tipo de comprobante antes de facturar.';
+    }
+    return null;
+}
 
 class FacturacionService{
     // F4.1 - HANDOFF blindaje facturacion y logs. Arma la instancia de ARCA y el payload
@@ -436,6 +454,19 @@ class FacturacionService{
     // aca la venta nunca se persiste sin que ARCA haya aprobado el comprobante (o, si el
     // guardado posterior falla, sin dejar registro en fe_emisiones para Regularizar).
     async Emitir(venta: Venta, objFactura: ObjFacturar, modificando: boolean, requestId?: string, usuario?: string): Promise<{ estado: string, cae?: string, caeVto?: moment.Moment, ticket?: number, idVenta?: string, idEmision?: number, neto?: number, iva?: number, ptoVenta?: number }> {
+        // 0. Coherencia proceso/comprobante (dic-2026). Se valida ANTES de cualquier otra cosa y,
+        // sobre todo, antes de pedirle el CAE a ARCA: un comprobante fiscal emitido no se puede
+        // deshacer. Caso real: Cotización (idProceso=2) con Factura C emitida (ventas 1644 y 2366).
+        const errorCoherencia = ValidarCoherenciaProcesoComprobante(venta, objFactura);
+        if (errorCoherencia) {
+            throw new AppError(CodigoError.VALIDACION, errorCoherencia, 400, {
+                modulo: 'FacturacionService',
+                metodo: 'Emitir',
+                idProceso: venta.idProceso,
+                tipoComprobante: objFactura.tipoComprobante
+            });
+        }
+
         // 1. Validaciones de negocio que ya existen en Agregar() (ValidarFacturacionDePresupuesto),
         // sin tocar ARCA. Conexion propia y corta, igual que Agregar().
         const conexionValidacion = await db.getConnection();
