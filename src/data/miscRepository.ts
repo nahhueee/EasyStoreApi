@@ -19,6 +19,7 @@ class MiscRepository{
                     let material:Material = new Material();
                     material.id = row['id'];
                     material.descripcion = row['descripcion'];
+                    material.fechaBaja = row['fechaBaja'];
                     //material.colores = await ObtenerColoresMaterial(connection, material.id!);
 
                     materiales.push(material);

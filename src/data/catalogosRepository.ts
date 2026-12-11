@@ -12,7 +12,7 @@ import { CodigoError } from '../logger/CodigosError';
 interface CatalogoConfig {
     tabla: string;
     // Campos editables además de id / fechaBaja / usuarioBaja. Cada campo nuevo necesita su validación en Normalizar.
-    campos: ('descripcion' | 'abreviatura' | 'orden')[];
+    campos: ('descripcion' | 'abreviatura' | 'orden' | 'hexa')[];
     ordenarPor: string;
     maxDescripcion: number;
     // Solo para catálogos con campo 'abreviatura' (obligatoria, se guarda en mayúsculas).
@@ -22,6 +22,8 @@ interface CatalogoConfig {
     // Si es true, la descripción de un registro en uso no se puede cambiar: el cruce con los comprobantes es por TEXTO.
     descripcionBloqueadaSiEnUso: boolean;
     mensajeRenombreBloqueado?: (enUso: number) => string;
+    // Tope del id (el código de barras reserva un ancho fijo). Si el mayor id ya llegó al tope, no se aceptan altas.
+    idMaximo?: { valor: number; mensaje: string };
 }
 
 // Catálogos de producto (F2): los productos referencian por ID (idTipo, idSubTipo, idTemporada, idGenero), así que
@@ -54,6 +56,28 @@ const CATALOGOS: Record<string, CatalogoConfig> = {
     'subtipos-producto': CatalogoDeProducto('subtipos_producto', 'idSubTipo'),
     'temporadas': CatalogoDeProducto('temporadas', 'idTemporada'),
     'generos': CatalogoDeProducto('generos', 'idGenero'),
+    // F3: los productos referencian por ID (idColor / idMaterial), así que renombrar no rompe nada.
+    // El id del color entra en el código de barras con 4 dígitos (GenerarCodigo): por eso tiene tope 9999.
+    'colores': {
+        tabla: 'colores',
+        campos: ['descripcion', 'hexa'],
+        ordenarPor: 't.descripcion',
+        maxDescripcion: 50,
+        sqlUso: `SELECT COUNT(*) FROM productos p WHERE p.idColor = t.id AND p.fechaBaja IS NULL`,
+        descripcionBloqueadaSiEnUso: false,
+        idMaximo: {
+            valor: 9999,
+            mensaje: 'No se pueden crear más colores: el id forma parte del código de barras (4 dígitos) y ya llegó a 9999.',
+        },
+    },
+    'materiales': {
+        tabla: 'materiales',
+        campos: ['descripcion'],
+        ordenarPor: 't.descripcion',
+        maxDescripcion: 50,
+        sqlUso: `SELECT COUNT(*) FROM productos p WHERE p.idMaterial = t.id AND p.fechaBaja IS NULL`,
+        descripcionBloqueadaSiEnUso: false,
+    },
 };
 
 function Validacion(mensaje: string, cat?: string): AppError {
@@ -92,6 +116,11 @@ function Normalizar(cfg: CatalogoConfig, body: any): Record<string, any> {
             if (!abreviatura) throw Validacion('La abreviatura es obligatoria.');
             if (abreviatura.length > max) throw Validacion(`La abreviatura no puede superar los ${max} caracteres.`);
             datos.abreviatura = abreviatura;
+        } else if (campo === 'hexa') {
+            // Acepta con o sin '#'; se guarda siempre como #RRGGBB en mayúsculas.
+            const hexa = String(body?.hexa ?? '').trim().replace(/^#/, '').toUpperCase();
+            if (!/^[0-9A-F]{6}$/.test(hexa)) throw Validacion('El color tiene que ser un hexadecimal válido (#RRGGBB).');
+            datos.hexa = '#' + hexa;
         } else if (campo === 'orden') {
             const crudo = body?.orden;
             if (crudo === undefined || crudo === null || crudo === '') continue; // alta: se asigna el siguiente; modificación: no se toca
@@ -158,6 +187,11 @@ class CatalogosRepository {
 
         try {
             await ValidarDuplicado(connection, cfg, datos.descripcion);
+
+            if (cfg.idMaximo) {
+                const [maximo]: any = await connection.query(`SELECT COALESCE(MAX(id), 0) AS maximo FROM ${cfg.tabla}`);
+                if (Number(maximo[0].maximo) >= cfg.idMaximo.valor) throw Validacion(cfg.idMaximo.mensaje, cat);
+            }
 
             if (cfg.campos.includes('orden') && datos.orden === undefined) {
                 const [filas]: any = await connection.query(`SELECT COALESCE(MAX(orden), 0) + 1 AS siguiente FROM ${cfg.tabla}`);
