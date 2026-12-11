@@ -169,9 +169,9 @@ router.post('/entregas-sin-cargo-excel', async (req, res) => {
     try {
         const lineas = await VentasRepo.ObtenerReporteEntregasSinCargo(req.body);
 
-        const buffer = await crearExcelEntregasSinCargo(lineas, puedeVerCostoInforme(req));
+        const buffer = await crearExcelEntregasSinCargo(lineas, puedeVerCostoInforme(req), req.body?.tipo === 'obsequio' ? 'obsequio' : 'esc');
 
-        res.setHeader('Content-Disposition', 'attachment; filename="entregas-sin-cargo.xlsx"');
+        res.setHeader('Content-Disposition', `attachment; filename="${req.body?.tipo === 'obsequio' ? 'obsequios' : 'entregas-sin-cargo'}.xlsx"`);
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
 
         res.send(buffer);

@@ -215,7 +215,7 @@ class EstadisticasRepository{
                 WHERE v.idCliente = ?
                 ${filtroFecha}
                 AND v.fechaBaja IS NULL
-                AND v.idProceso NOT IN (${IdProceso.ENTREGA_SIN_CARGO}, ${IdProceso.DEVOLUCION_ENTREGA})
+                AND v.idProceso NOT IN (${IdProceso.ENTREGA_SIN_CARGO}, ${IdProceso.DEVOLUCION_ENTREGA}, ${IdProceso.OBSEQUIO}, ${IdProceso.DEVOLUCION_OBSEQUIO})
                 GROUP BY v.idProceso, pr.descripcion
                 ORDER BY v.idProceso
             `;

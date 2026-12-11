@@ -7,9 +7,10 @@ import { ResultSetHeader, RowDataPacket } from 'mysql2';
 import { PoolConnection } from 'mysql2/promise';
 import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
+import logger from '../log/loggerGeneral';
 import { Cliente } from '../models/Cliente';
-import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos } from './ventasAdelantos';
-import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
+import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos, ValidarPermisoSinProductos } from './ventasAdelantos';
+import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, esProcesoSinCargo, esDevolucionSinCargo, ProcesosSinCargo, TIPO_RELACIONADO_OBSEQUIO, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
 import { TipoComprobante } from '../models/objFacturar';
 import { analizarTalle } from '../services/excelConciliacionService';
 import { FeEmisionesRepo } from './feEmisionesRepository';
@@ -610,7 +611,8 @@ class VentasRepository{
     // Entregas sin cargo (8, en positivo) y sus Devoluciones (9, en negativo) para ver el neto.
     // Filtros: los de la pantalla de Facturacion (fechas + cliente). Sin filtro por motivo.
     private FiltroEntregasSinCargo(filtros:any):string {
-        let filtro = ` AND v.idProceso IN (${IdProceso.ENTREGA_SIN_CARGO}, ${IdProceso.DEVOLUCION_ENTREGA})`;
+        const p = ProcesosSinCargo(filtros?.tipo);
+        let filtro = ` AND v.idProceso IN (${p.emision}, ${p.devolucion})`;
         const idCliente = Number(filtros?.cliente) || 0;
         if(idCliente != 0) filtro += ` AND v.idCliente = ${idCliente}`;
         if (filtros?.fechas?.length === 2 && filtros.fechas[0] && filtros.fechas[1]) {
@@ -630,7 +632,8 @@ class VentasRepository{
         const connection = await db.getConnection();
         try {
             const filtro = this.FiltroEntregasSinCargo(filtros);
-            const signo = `IF(v.idProceso = ${IdProceso.DEVOLUCION_ENTREGA}, -1, 1)`;
+            const p = ProcesosSinCargo(filtros?.tipo);
+            const signo = `IF(v.idProceso = ${p.devolucion}, -1, 1)`;
 
             const queryProductos = `
             SELECT
@@ -642,6 +645,7 @@ class VentasRepository{
                 v.hora,
                 c.nombre AS cliente,
                 v.motivoEntrega,
+                v.observacion,
                 vp.id AS idLinea,
                 IF(vp.tipoItem = '${TipoItemVenta.CATALOGO}', 'Prenda', 'No catalogado') AS tipoItem,
                 prod.codigo AS codigo,
@@ -649,11 +653,11 @@ class VentasRepository{
                 vp.cantidad * ${signo} AS cantidad,
                 vp.precio AS precio,
                 vp.total * ${signo} AS total,
-                IF(v.idProceso = ${IdProceso.DEVOLUCION_ENTREGA},
+                IF(v.idProceso = ${p.devolucion},
                     (SELECT SUM(e.costoUnitario * e.cantidad) / SUM(e.cantidad)
                        FROM ventas_productos e
                        INNER JOIN ventas esc ON esc.id = e.idVenta
-                            AND esc.idProceso = ${IdProceso.ENTREGA_SIN_CARGO}
+                            AND esc.idProceso = ${p.emision}
                             AND esc.nroProceso = v.nroRelacionado
                             AND esc.fechaBaja IS NULL
                       WHERE e.idProducto = vp.idProducto AND e.tipoItem = vp.tipoItem
@@ -680,6 +684,7 @@ class VentasRepository{
                 v.hora,
                 c.nombre AS cliente,
                 v.motivoEntrega,
+                v.observacion,
                 vs.id AS idLinea,
                 'Servicio' AS tipoItem,
                 s.codigo AS codigo,
@@ -1115,18 +1120,20 @@ class VentasRepository{
         // Nota de Empaque: facturas de adelanto vinculadas (oct-2026, ver ventasAdelantos.ts).
         if (venta.idProceso === IdProceso.NOTA_EMPAQUE) venta.adelantos = await AdelantosDeNE(connection, venta.id!);
         // Factura final de una NE con adelantos (F3): los trae para mostrar "Adelanto s/ Fact. ..." en el resumen.
-        else if (venta.idProceso === IdProceso.FACTURA && venta.tipoRelacionado === TipoRelacionado.NOTA_EMPAQUE && venta.nroRelacionado) {
+        else if ((venta.idProceso === IdProceso.FACTURA || venta.idProceso === IdProceso.COTIZACION) && venta.tipoRelacionado === TipoRelacionado.NOTA_EMPAQUE && venta.nroRelacionado) {
             const adelantosFinal = await AdelantosDeNEPorNro(connection, venta.nroRelacionado);
             if (adelantosFinal.length > 0) venta.adelantos = adelantosFinal;
         }
-        // Entrega sin cargo: sus "notas" son las Devoluciones de entrega (proceso 9, comprobante 99).
-        const esEntregaSC = venta.idProceso === IdProceso.ENTREGA_SIN_CARGO;
-        venta.notas = await ObtenerNotasVenta(connection, venta.nroProceso!, venta.proceso!, esEntregaSC ? IdProceso.DEVOLUCION_ENTREGA : IdProceso.NOTA_CREDITO);
+        // Entrega sin cargo / Obsequio: sus "notas" son las Devoluciones de entrega (proceso 9) o de obsequio
+        // (proceso 11), comprobante 99.
+        const esEntregaSC = esProcesoSinCargo(venta.idProceso);
+        const idProcesoDevolucion = venta.idProceso === IdProceso.OBSEQUIO ? IdProceso.DEVOLUCION_OBSEQUIO : IdProceso.DEVOLUCION_ENTREGA;
+        venta.notas = await ObtenerNotasVenta(connection, venta.nroProceso!, venta.proceso!, esEntregaSC ? idProcesoDevolucion : IdProceso.NOTA_CREDITO);
         venta.cantidadesAcreditadas = await ObtenerCantidadesAcreditadas(connection, venta.nroProceso!, venta.proceso!);
         // Las devoluciones de una ESC son internas (comprobante 99, sin ARCA): viajan por el bucket
         // "interno" para que el diálogo de notas del front funcione sin ramas especiales de cálculo.
         venta.cantidadesAcreditadasInterna = esEntregaSC
-            ? await ObtenerCantidadesAcreditadasPorTipo(connection, venta.nroProceso!, venta.proceso!, [TipoComprobante.COTIZACION], IdProceso.DEVOLUCION_ENTREGA)
+            ? await ObtenerCantidadesAcreditadasPorTipo(connection, venta.nroProceso!, venta.proceso!, [TipoComprobante.COTIZACION], idProcesoDevolucion)
             : await ObtenerCantidadesAcreditadasInterna(connection, venta.nroProceso!, venta.proceso!);
         return venta;
     }
@@ -1183,10 +1190,19 @@ class VentasRepository{
     private async AgregarBody(connection: PoolConnection, venta:Venta, usuario: string, facturando: boolean = !!venta.factura, permitirNegativo: boolean = false): Promise<string> {
         // Entrega sin cargo: validación estructural y campos forzados acá (y no solo en Agregar)
         // para cubrir TODOS los caminos que llegan a AgregarBody, incluso un POST armado a mano.
-        if (venta.idProceso === IdProceso.ENTREGA_SIN_CARGO) NormalizarEntregaSinCargo(venta);
+        if (esProcesoSinCargo(venta.idProceso)) {
+            NormalizarEntregaSinCargo(venta);
+            if (venta.idProceso === IdProceso.ENTREGA_SIN_CARGO) {
+                // Dic-2026: solo clientes Embajador / Acuerdo. La categoría se lee de la base, no del front.
+                await ValidarCategoriaClienteEntregaSinCargo(connection, venta);
+            } else {
+                // Obsequio: cualquier cliente, pero con cliente, NE y observación obligatorios.
+                ValidarObsequio(venta);
+            }
+        }
         // Devolución de entrega: valida contra la ESC (con lock de su fila, dentro de la transacción) y
         // fuerza los campos; ver ValidarYNormalizarDevolucionEntrega.
-        if (venta.idProceso === IdProceso.DEVOLUCION_ENTREGA) await ValidarYNormalizarDevolucionEntrega(connection, venta);
+        if (esDevolucionSinCargo(venta.idProceso)) await ValidarYNormalizarDevolucionEntrega(connection, venta);
         // Nota de Empaque armada desde un Pedido (nov-2026): se valida acá, dentro de la transacción y con
         // lock sobre el Pedido, para que dos NE simultáneas no tomen el mismo Pedido.
         if (venta.idProceso === IdProceso.NOTA_EMPAQUE) {
@@ -1280,8 +1296,8 @@ class VentasRepository{
         // ya tenía reservado (ver ValidarDisponibleReservas).
         const descuentaStockAhora = facturando
             || (venta.idProceso == IdProceso.COTIZACION && venta.estado == EstadoVenta.FINALIZADA)
-            || venta.idProceso === IdProceso.ENTREGA_SIN_CARGO;
-        const esMovimientoDeEntrada = venta.idProceso === IdProceso.NOTA_CREDITO || venta.idProceso === IdProceso.DEVOLUCION_ENTREGA;
+            || esProcesoSinCargo(venta.idProceso);
+        const esMovimientoDeEntrada = venta.idProceso === IdProceso.NOTA_CREDITO || esDevolucionSinCargo(venta.idProceso);
         if (!permitirNegativo && descuentaStockAhora && !esMovimientoDeEntrada && venta.productos?.length) {
             const origenReserva = await ProductosRepo.ObtenerIdOrigenReserva(connection, venta.nroRelacionado, venta.tipoRelacionado);
             await ProductosRepo.ValidarDisponibleReservas(connection, venta.productos, { excluirVenta: venta.id, origenReserva });
@@ -1294,7 +1310,7 @@ class VentasRepository{
                 await InsertProductoVenta(connection, element, true); // Agregar: venta nueva, resuelve costo
                 const finalizandoCotizacion = venta.idProceso == IdProceso.COTIZACION && venta.estado == EstadoVenta.FINALIZADA;
                 // La Entrega sin cargo descuenta stock como una Cotización finalizada (mercadería que sale).
-                const entregandoSinCargo = venta.idProceso === IdProceso.ENTREGA_SIN_CARGO;
+                const entregandoSinCargo = esProcesoSinCargo(venta.idProceso);
 
                 // Signo del movimiento de stock atado a idProceso, no a un flag aparte:
                 // una Nota de Crédito SIEMPRE devuelve stock (venga del flujo clásico
@@ -1321,7 +1337,7 @@ class VentasRepository{
                 // pasar en producción sólo porque nadie facturó un presupuesto todavía.
                 if(element.tipoItem === TipoItemVenta.PRESUPUESTO) continue;
 
-                if(venta.idProceso === IdProceso.NOTA_CREDITO || venta.idProceso === IdProceso.DEVOLUCION_ENTREGA){
+                if(venta.idProceso === IdProceso.NOTA_CREDITO || esDevolucionSinCargo(venta.idProceso)){
                     await ProductosRepo.ActualizarInventario(connection, element, "+");
                 }else{
                     if(facturando || finalizandoCotizacion || entregandoSinCargo)
@@ -1362,7 +1378,7 @@ class VentasRepository{
 
         // Fecha de entrega obligatoria en Pedido y Nota de Empaque (nov-2026): el front la exige, pero esa
         // validación es cosmética - esta es la real (cubre también "Pasar a NE" y POSTs armados a mano).
-        const errorFechaEntrega = ValidarFechaEntregaObligatoria(venta);
+        const errorFechaEntrega = ValidarFechaEntregaObligatoria(venta) ?? ValidarDatosFacturacionNotaEmpaque(venta);
         if (errorFechaEntrega) {
             connection.release();
             throw new AppError(CodigoError.VALIDACION, errorFechaEntrega, 400, { modulo: 'VentasRepository', metodo: 'Agregar' });
@@ -1378,7 +1394,8 @@ class VentasRepository{
             ?? await ValidarFacturacionDeNotaEmpaque(connection, venta)
             ?? await ValidarFacturacionDePedido(connection, venta)
             ?? await ValidarNotaCreditoSobreAdelanto(connection, venta)
-            ?? await ValidarMotivoSinProductos(connection, venta);
+            ?? await ValidarMotivoSinProductos(connection, venta)
+            ?? await ValidarPermisoSinProductos(connection, venta, usuario);
         if (errorPresupuesto) {
             connection.release();
             // Se lanza (antes se devolvía el texto con HTTP 200): el front tomaba el string como
@@ -1700,7 +1717,7 @@ class VentasRepository{
         // Entrega sin cargo / Devolución de entrega: no se modifican (corregir = Devolución de
         // entrega + ESC nueva, así el stock se mueve por un solo camino y queda auditado). Se
         // chequea la fila guardada Y el payload, para que tampoco se pueda convertir otra venta.
-        const esEntrega = (id: any) => id === IdProceso.ENTREGA_SIN_CARGO || id === IdProceso.DEVOLUCION_ENTREGA;
+        const esEntrega = (id: any) => esProcesoSinCargo(id) || id === IdProceso.DEVOLUCION_ENTREGA || id === IdProceso.DEVOLUCION_OBSEQUIO;
         if (esEntrega(filaActual?.idProceso) || esEntrega(venta.idProceso)) {
             throw new AppError(
                 CodigoError.VALIDACION,
@@ -1850,7 +1867,7 @@ class VentasRepository{
     }
 
     async Modificar(venta:Venta, usuario: string): Promise<string>{
-        const errorFechaEntrega = ValidarFechaEntregaObligatoria(venta);
+        const errorFechaEntrega = ValidarFechaEntregaObligatoria(venta) ?? ValidarDatosFacturacionNotaEmpaque(venta);
         if (errorFechaEntrega)
             throw new AppError(CodigoError.VALIDACION, errorFechaEntrega, 400, { modulo: 'VentasRepository', metodo: 'Modificar' });
 
@@ -1911,12 +1928,13 @@ class VentasRepository{
     // Desde oct-2026 también valida la facturación desde una Nota de Empaque (el nombre del
     // método se mantiene para no tocar FacturacionService; es el único punto de validación
     // previo a /ventas/emitir).
-    async ValidarPresupuestoParaFacturar(connection: PoolConnection, venta: Venta): Promise<string | null> {
+    async ValidarPresupuestoParaFacturar(connection: PoolConnection, venta: Venta, usuario?: string): Promise<string | null> {
         return (await ValidarFacturacionDePresupuesto(connection, venta))
             ?? (await ValidarFacturacionDeNotaEmpaque(connection, venta))
             ?? (await ValidarFacturacionDePedido(connection, venta))
             ?? (await ValidarNotaCreditoSobreAdelanto(connection, venta))
-            ?? (await ValidarMotivoSinProductos(connection, venta));
+            ?? (await ValidarMotivoSinProductos(connection, venta))
+            ?? (await ValidarPermisoSinProductos(connection, venta, usuario));
     }
 
     // F4.3 - HANDOFF blindaje facturacion y logs. Persiste la venta de un pendiente
@@ -1955,7 +1973,7 @@ class VentasRepository{
             // dos aprobaciones simultáneas de la misma prenda no pasen las dos. La primera lectura
             // tiene que ser con lock (ver ValidarDisponibleReservas).
             const [filas]: any = await connection.query(
-                "SELECT idProceso, estado, fechaBaja FROM ventas WHERE id = ? FOR UPDATE",
+                "SELECT idProceso, estado, fechaBaja, idEmpresa, idTComprobante FROM ventas WHERE id = ? FOR UPDATE",
                 [data.idVenta]
             );
             const fila = filas?.[0];
@@ -1980,12 +1998,42 @@ class VentasRepository{
                 );
                 await ProductosRepo.ValidarDisponibleReservas(connection, items, { excluirVenta: data.idVenta });
 
+                // Las NE anteriores a nov-2026 no tienen empresa ni comprobante: hay que completarlos (editando la
+                // nota) antes de aprobarlas, porque la aprobación es justamente el control de esos datos.
+                if (!fila.idEmpresa || !fila.idTComprobante) {
+                    throw new AppError(
+                        CodigoError.VALIDACION,
+                        'La nota de empaque no tiene cargados los datos de facturación (empresa y tipo de comprobante). Editala, completalos y volvé a aprobarla.',
+                        409,
+                        { modulo: 'VentasRepository', metodo: 'Aprobar', idVenta: data.idVenta }
+                    );
+                }
+
+                // Aprobador elegido a mano (nov-2026): en la fábrica las máquinas se comparten entre
+                // usuarios, así que quien aprueba no es necesariamente el de la sesión. Se valida
+                // acá porque el front solo es una ayuda: tiene que existir y no ser "admin".
+                const [aprobadores]: any = await connection.query(
+                    "SELECT usuario FROM usuarios WHERE id = ? AND LOWER(usuario) <> 'admin'",
+                    [data.idUsuarioAprobador ?? 0]
+                );
+                const aprobador: string | undefined = aprobadores?.[0]?.usuario;
+                if (!aprobador) {
+                    throw new AppError(
+                        CodigoError.VALIDACION,
+                        'Tenés que elegir el usuario que aprueba la nota de empaque.',
+                        400,
+                        { modulo: 'VentasRepository', metodo: 'Aprobar', idVenta: data.idVenta }
+                    );
+                }
+
                 // Se registra quién y cuándo aprobó (auditoría de la NE, oct-2026): no hay roles de
-                // aprobación, así que esto es lo que permite reconstruir el control después.
+                // aprobación, así que esto es lo que permite reconstruir el control después. El
+                // usuario de la sesión no se pierde: queda en el log junto al aprobador elegido.
                 await connection.query(
                     `UPDATE ventas SET estado = '${EstadoVenta.APROBADA}', usuarioAprobacion = ?, fechaAprobacion = NOW() WHERE id = ? AND idProceso = ${IdProceso.NOTA_EMPAQUE} AND estado = '${EstadoVenta.PENDIENTE}'`,
-                    [usuario ?? null, data.idVenta]
+                    [aprobador, data.idVenta]
                 );
+                logger.info(`NE ${data.idVenta} aprobada por ${aprobador} (sesión: ${usuario ?? 'desconocido'}).`);
             }
 
             await connection.commit();
@@ -2113,14 +2161,15 @@ function OrdenVentasSql(orden: any, direccion: any): string {
 // producto porque ValidarYNormalizarDevolucionEntrega ya impide devolver más de lo entregado por
 // ítem. Las devoluciones se cuentan sin importar su fecha (pueden caer fuera del rango filtrado).
 // El estado de la ESC no sirve para esto: queda "Finalizada" aunque se devuelva todo.
-function FiltroConSaldoPorDevolverSql(): string {
+function FiltroConSaldoPorDevolverSql(tipo?: string): string {
+    const p = ProcesosSinCargo(tipo);
     const devueltoDe = (tabla: string) => `
         SELECT SUM(dl.cantidad) FROM ventas d
             INNER JOIN ${tabla} dl ON dl.idVenta = d.id
-        WHERE d.idProceso = ${IdProceso.DEVOLUCION_ENTREGA} AND d.fechaBaja IS NULL
-            AND d.tipoRelacionado = '${TIPO_RELACIONADO_ENTREGA_SIN_CARGO}'
+        WHERE d.idProceso = ${p.devolucion} AND d.fechaBaja IS NULL
+            AND d.tipoRelacionado = '${p.tipoRelacionado}'
             AND d.nroRelacionado = v.nroProceso AND d.idCliente = v.idCliente`;
-    return ` AND v.idProceso = ${IdProceso.ENTREGA_SIN_CARGO} AND (
+    return ` AND v.idProceso = ${p.emision} AND (
         IFNULL((SELECT SUM(el.cantidad) FROM ventas_productos el WHERE el.idVenta = v.id), 0)
         + IFNULL((SELECT SUM(es.cantidad) FROM ventas_servicios es WHERE es.idVenta = v.id), 0)
         - IFNULL((${devueltoDe('ventas_productos')}), 0)
@@ -2170,6 +2219,8 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<string>{
                 filtro += " AND v.idProceso IN (1,2,3,4," + IdProceso.ENTREGA_SIN_CARGO + "," + IdProceso.DEVOLUCION_ENTREGA + ") ";
             if (filtros.tipo == 'pre')
                 filtro += " AND v.idProceso IN (5,6,7) ";
+            if (filtros.tipo == 'obsequio')
+                filtro += " AND v.idProceso IN (" + IdProceso.OBSEQUIO + "," + IdProceso.DEVOLUCION_OBSEQUIO + ") ";
         }
 
         if(filtros.idProceso && filtros.idProceso != 0){
@@ -2182,7 +2233,7 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<string>{
         // Solo documentos abiertos (nov-2026, atajo "Entregas de esta semana"): excluye los ya cerrados/usados.
         if (filtros.soloPendientes)
             filtro += ` AND v.estado NOT IN (${ESTADOS_PRE_CERRADOS.map(e => `'${e}'`).join(', ')})`;
-        if (filtros.conSaldoPorDevolver) filtro += FiltroConSaldoPorDevolverSql();
+        if (filtros.conSaldoPorDevolver) filtro += FiltroConSaldoPorDevolverSql(filtros.tipo);
 
         if (filtros.fechas?.length === 2 && filtros.fechas[0] && filtros.fechas[1]) {
             const desde = moment.utc(filtros.fechas[0]).format('YYYY-MM-DD');
@@ -2236,12 +2287,13 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<string>{
 
         //Arma la Query con el paginado y los filtros correspondientes
         query = count +
-                " SELECT v.*, c.nombre, c.razonSocial, c.idCondIva, c.idTipoDocumento, c.documento, c.idCategoria, ci.descripcion AS condicionIva, pv.descripcion AS proceso, e.razonSocial AS empresa, tc.descripcion AS tipoComprobante, td.descripcion AS tipoDescuento " +
+                " SELECT v.*, c.nombre, c.razonSocial, c.idCondIva, c.idTipoDocumento, c.documento, c.idCategoria, ci.descripcion AS condicionIva, pv.descripcion AS proceso, ptv.descripcion AS punto, e.razonSocial AS empresa, tc.descripcion AS tipoComprobante, td.descripcion AS tipoDescuento " +
                 condicional + 
                 " FROM ventas v " + 
                 " LEFT JOIN clientes c ON c.id = v.idCliente " +
                 " LEFT JOIN procesos_venta pv ON pv.id = v.idProceso " +
                 " LEFT JOIN empresas e ON e.id = v.idEmpresa " +
+                " LEFT JOIN puntos_venta ptv ON ptv.id = v.idPunto " +
                 " LEFT JOIN tipos_comprobantes tc ON tc.id = v.idTComprobante " +
                 " LEFT JOIN tipos_descuento td ON td.id = v.idTDescuento " +
                 " LEFT JOIN condiciones_iva ci ON ci.id = c.idCondIva " +
@@ -2862,6 +2914,17 @@ function ValidarFechaEntregaObligatoria(venta: Venta): string | null {
     return 'La fecha de entrega es obligatoria.';
 }
 
+// Datos de facturación obligatorios en la Nota de Empaque (nov-2026, pedido del cliente): la NE es el
+// paso de control previo a facturar, así que se carga con empresa y tipo de comprobante (Factura A/B/C o
+// Cotización) para que se controlen e impriman ANTES de aprobarla. El punto de venta ya es obligatorio
+// en toda venta. Solo mira la NE que se guarda: las viejas sin estos datos se completan al editarlas.
+function ValidarDatosFacturacionNotaEmpaque(venta: Venta): string | null {
+    if (venta.idProceso !== IdProceso.NOTA_EMPAQUE) return null;
+    if (!venta.idEmpresa) return 'La empresa con la que se va a facturar es obligatoria en la nota de empaque.';
+    if (!venta.idTipoComprobante) return 'El tipo de comprobante con el que se va a facturar es obligatorio en la nota de empaque.';
+    return null;
+}
+
 // Valida que una venta que se factura a partir de un Presupuesto sea una copia fiel de
 // ese presupuesto: mismos ítems, mismas cantidades, mismos precios unitarios. Devuelve
 // null si está OK, o el mensaje de error si no.
@@ -3069,21 +3132,25 @@ async function ValidarNotaEmpaqueDesdePedido(connection, venta: Venta): Promise<
 //  - No genera deuda ni cobro: sin pagos, sin comprobante fiscal, impaga = 0.
 //  - Se valoriza a precio de lista: sin descuento general, redondeo ni recargo por transferencia.
 function NormalizarEntregaSinCargo(venta: Venta): void {
+    const esObsequio = venta.idProceso === IdProceso.OBSEQUIO;
     const rechazar = (mensaje: string) => {
         throw new AppError(CodigoError.VALIDACION, mensaje, 400, { modulo: 'VentasRepository', metodo: 'NormalizarEntregaSinCargo' });
     };
 
     if (venta.tipoRelacionado !== TipoRelacionado.NOTA_EMPAQUE || !venta.nroRelacionado)
-        rechazar('Una entrega sin cargo solo se puede emitir a partir de una nota de empaque aprobada.');
+        rechazar(`${esObsequio ? 'Un obsequio' : 'Una entrega sin cargo'} solo se puede emitir a partir de una nota de empaque aprobada.`);
 
-    if (!Object.values(MotivoEntregaSinCargo).includes(venta.motivoEntrega as MotivoEntregaSinCargo))
+    // El Obsequio no lleva motivo (D14): se limpia por si el front lo mandara.
+    if (esObsequio)
+        venta.motivoEntrega = undefined;
+    else if (!Object.values(MotivoEntregaSinCargo).includes(venta.motivoEntrega as MotivoEntregaSinCargo))
         rechazar('Indicá el motivo de la entrega sin cargo (EMBAJADOR, EVENTO u OTRO).');
 
     if ((venta.pagos ?? []).length > 0)
-        rechazar('Una entrega sin cargo no admite pagos: no genera deuda ni cobro.');
+        rechazar(`${esObsequio ? 'Un obsequio' : 'Una entrega sin cargo'} no admite pagos: no genera deuda ni cobro.`);
 
     if (venta.factura)
-        rechazar('Una entrega sin cargo no lleva comprobante fiscal.');
+        rechazar(`${esObsequio ? 'Un obsequio' : 'Una entrega sin cargo'} no lleva comprobante fiscal.`);
 
     venta.idTipoComprobante = TipoComprobante.COTIZACION; // 99 = SIN_COMPROBANTE
     venta.estado = EstadoVenta.FINALIZADA;
@@ -3093,7 +3160,37 @@ function NormalizarEntregaSinCargo(venta: Venta): void {
     venta.redondeo = 0;
 }
 
-// Devolución de entrega (oct-2026, F3): inversa de la ESC, mismo camino que una NC. Reglas del backend:
+// Obsequio (dic-2026, D10-D18): a diferencia de la ESC no mira la categoría del cliente (se puede regalar a
+// cualquiera), pero exige cliente y observación (qué se regala y por qué). La NE obligatoria y los campos
+// forzados los resuelve NormalizarEntregaSinCargo; la validación de la NE, ValidarFacturacionDeNotaEmpaque.
+function ValidarObsequio(venta: Venta): void {
+    const rechazar = (mensaje: string): never => {
+        throw new AppError(CodigoError.VALIDACION, mensaje, 400, { modulo: 'VentasRepository', metodo: 'ValidarObsequio' });
+    };
+    if (!venta.cliente?.id) rechazar('El obsequio necesita un cliente.');
+    if (!venta.observacion || !venta.observacion.trim()) rechazar('Indicá la observación del obsequio (qué se regala y por qué).');
+}
+
+// Entrega sin cargo (dic-2026): solo para clientes categoría EMBAJADOR o ACUERDO / PREMIOS
+// (CATEGORIAS_CON_ENTREGA_SIN_CARGO). La categoría se lee de la base con la misma conexión; lo que manda el
+// front (venta.cliente.idCategoria) no se usa. Se valida solo al emitir: la Devolución de entrega no la
+// revalida, porque hay ESC emitidas antes de esta regla a clientes de otras categorías.
+async function ValidarCategoriaClienteEntregaSinCargo(connection: PoolConnection, venta: Venta): Promise<void> {
+    const rechazar = (mensaje: string): never => {
+        throw new AppError(CodigoError.VALIDACION, mensaje, 400, { modulo: 'VentasRepository', metodo: 'ValidarCategoriaClienteEntregaSinCargo' });
+    };
+
+    if (!venta.cliente?.id) rechazar('La entrega sin cargo necesita un cliente.');
+    const [filas] = await connection.query("SELECT idCategoria FROM clientes WHERE id = ?", [venta.cliente!.id]);
+    const cliente = Array.isArray(filas) ? (filas as any[])[0] : undefined;
+    if (!cliente) rechazar('No se encontró el cliente de la entrega sin cargo.');
+    if (!CATEGORIAS_CON_ENTREGA_SIN_CARGO.includes(Number(cliente.idCategoria)))
+        rechazar('La entrega sin cargo solo se puede emitir a clientes de categoría Embajador o Acuerdo.');
+}
+
+// Devolución de entrega (oct-2026, F3) y Devolución de obsequio (dic-2026, F3 del Obsequio): inversa de la ESC /
+// del Obsequio, mismo camino que una NC. El proceso 9 trabaja sobre la ESC (8) y el 11 sobre el Obsequio (10).
+// Reglas del backend:
 //  - Referencia a una ESC existente, Finalizada, del mismo cliente y empresa (la fila de la ESC se
 //    bloquea con FOR UPDATE: dos devoluciones simultáneas no pueden pasar el tope las dos).
 //  - Tope: por producto+tipoItem y por servicio, lo devuelto (acumulado de devoluciones previas
@@ -3106,22 +3203,28 @@ async function ValidarYNormalizarDevolucionEntrega(connection, venta: Venta): Pr
         throw new AppError(CodigoError.VALIDACION, mensaje, 400, { modulo: 'VentasRepository', metodo: 'ValidarYNormalizarDevolucionEntrega' });
     };
 
-    if (venta.tipoRelacionado !== TIPO_RELACIONADO_ENTREGA_SIN_CARGO || !venta.nroRelacionado)
-        rechazar('Una devolución de entrega se emite sobre una entrega sin cargo existente.');
-    if ((venta.pagos ?? []).length > 0) rechazar('Una devolución de entrega no admite pagos.');
-    if (venta.factura) rechazar('Una devolución de entrega no lleva comprobante fiscal.');
+    // Qué se devuelve: la ESC (proceso 9) o el Obsequio (proceso 11). `nombre` se usa solo en los mensajes.
+    const esObsequio = venta.idProceso === IdProceso.DEVOLUCION_OBSEQUIO;
+    const origen = esObsequio
+        ? { idProceso: IdProceso.OBSEQUIO, tipoRelacionado: TIPO_RELACIONADO_OBSEQUIO, devolucion: 'devolución de obsequio', nombre: 'obsequio', idDevolucion: IdProceso.DEVOLUCION_OBSEQUIO }
+        : { idProceso: IdProceso.ENTREGA_SIN_CARGO, tipoRelacionado: TIPO_RELACIONADO_ENTREGA_SIN_CARGO, devolucion: 'devolución de entrega', nombre: 'entrega sin cargo', idDevolucion: IdProceso.DEVOLUCION_ENTREGA };
+
+    if (venta.tipoRelacionado !== origen.tipoRelacionado || !venta.nroRelacionado)
+        rechazar(`Una ${origen.devolucion} se emite sobre ${esObsequio ? 'un' : 'una'} ${origen.nombre} existente.`);
+    if ((venta.pagos ?? []).length > 0) rechazar(`Una ${origen.devolucion} no admite pagos.`);
+    if (venta.factura) rechazar(`Una ${origen.devolucion} no lleva comprobante fiscal.`);
 
     const [filas] = await connection.query(
         "SELECT id, nroProceso, idCliente, idEmpresa, estado, motivoEntrega FROM ventas WHERE nroProceso = ? AND idProceso = ? AND fechaBaja IS NULL FOR UPDATE",
-        [venta.nroRelacionado, IdProceso.ENTREGA_SIN_CARGO]
+        [venta.nroRelacionado, origen.idProceso]
     );
     const esc = Array.isArray(filas) ? filas[0] : undefined;
-    if (!esc) rechazar(`No se encontró la entrega sin cargo Nro ${venta.nroRelacionado}.`);
-    if (esc.estado !== EstadoVenta.FINALIZADA) rechazar(`La entrega sin cargo Nro ${venta.nroRelacionado} está ${esc.estado}: no admite devoluciones.`);
+    if (!esc) rechazar(`No se encontró ${esObsequio ? 'el' : 'la'} ${origen.nombre} Nro ${venta.nroRelacionado}.`);
+    if (esc.estado !== EstadoVenta.FINALIZADA) rechazar(`${esObsequio ? 'El' : 'La'} ${origen.nombre} Nro ${venta.nroRelacionado} está ${esc.estado}: no admite devoluciones.`);
     if (Number(esc.idCliente) !== Number(venta.cliente?.id))
-        rechazar(`El cliente no coincide con el de la entrega sin cargo Nro ${venta.nroRelacionado}.`);
+        rechazar(`El cliente no coincide con el ${esObsequio ? 'del' : 'de la'} ${origen.nombre} Nro ${venta.nroRelacionado}.`);
     if (Number(esc.idEmpresa) !== Number(venta.idEmpresa))
-        rechazar(`La empresa no coincide con la de la entrega sin cargo Nro ${venta.nroRelacionado}.`);
+        rechazar(`La empresa no coincide con la ${esObsequio ? 'del' : 'de la'} ${origen.nombre} Nro ${venta.nroRelacionado}.`);
 
     const clave = (id: any, tipoItem: any) => `${id}|${tipoItem ?? ''}`;
     const sumar = (mapa: Map<string, number>, k: string, cant: any) => mapa.set(k, (mapa.get(k) ?? 0) + (Number(cant) || 0));
@@ -3136,7 +3239,7 @@ async function ValidarYNormalizarDevolucionEntrega(connection, venta: Venta): Pr
     for (const r of servsEsc as any[]) entregadoServ.set(Number(r.idServicio), Number(r.cantidad) || 0);
 
     const previas = await ObtenerCantidadesAcreditadasPorTipo(
-        connection, esc.nroProceso, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, [TipoComprobante.COTIZACION], IdProceso.DEVOLUCION_ENTREGA);
+        connection, esc.nroProceso, origen.tipoRelacionado, [TipoComprobante.COTIZACION], origen.idDevolucion);
     const devuelto = new Map<string, number>();
     for (const p of previas.productos ?? []) sumar(devuelto, clave(p.idProducto, p.tipoItem), p.cantidad);
     const devueltoServ = new Map<number, number>();
@@ -3148,24 +3251,24 @@ async function ValidarYNormalizarDevolucionEntrega(connection, venta: Venta): Pr
     for (const sv of venta.servicios ?? []) ahoraServ.set(Number(sv.idServicio), (ahoraServ.get(Number(sv.idServicio)) ?? 0) + (Number(sv.cantidad) || 0));
 
     const hayItems = [...ahora.values(), ...ahoraServ.values()].some(c => c > 0);
-    if (!hayItems) rechazar('La devolución de entrega no tiene ítems para devolver.');
+    if (!hayItems) rechazar(`La ${origen.devolucion} no tiene ítems para devolver.`);
 
     const EPS = 0.0001;
     for (const [k, cant] of ahora) {
         if (cant <= 0) continue;
         const max = entregado.get(k);
-        if (max === undefined) rechazar('La devolución incluye un producto que no figura en la entrega sin cargo.');
+        if (max === undefined) rechazar(`La devolución incluye un producto que no figura ${esObsequio ? 'en el' : 'en la'} ${origen.nombre}.`);
         const disponible = (max as number) - (devuelto.get(k) ?? 0);
         if (cant > disponible + EPS)
-            rechazar(`La cantidad a devolver supera lo entregado y no devuelto de la entrega sin cargo Nro ${venta.nroRelacionado} (disponible: ${disponible}, a devolver: ${cant}).`);
+            rechazar(`La cantidad a devolver supera lo entregado y no devuelto ${esObsequio ? 'del' : 'de la'} ${origen.nombre} Nro ${venta.nroRelacionado} (disponible: ${disponible}, a devolver: ${cant}).`);
     }
     for (const [id, cant] of ahoraServ) {
         if (cant <= 0) continue;
         const max = entregadoServ.get(id);
-        if (max === undefined) rechazar('La devolución incluye un servicio que no figura en la entrega sin cargo.');
+        if (max === undefined) rechazar(`La devolución incluye un servicio que no figura ${esObsequio ? 'en el' : 'en la'} ${origen.nombre}.`);
         const disponible = (max as number) - (devueltoServ.get(id) ?? 0);
         if (cant > disponible + EPS)
-            rechazar(`La cantidad de servicios a devolver supera lo entregado y no devuelto de la entrega sin cargo Nro ${venta.nroRelacionado}.`);
+            rechazar(`La cantidad de servicios a devolver supera lo entregado y no devuelto ${esObsequio ? 'del' : 'de la'} ${origen.nombre} Nro ${venta.nroRelacionado}.`);
     }
 
     venta.idTipoComprobante = TipoComprobante.COTIZACION; // 99
@@ -3192,12 +3295,12 @@ async function ValidarYNormalizarDevolucionEntrega(connection, venta: Venta): Pr
 async function ValidarFacturacionDeNotaEmpaque(connection, venta:Venta): Promise<string | null> {
     const esFacturaDesdeNota =
         venta.tipoRelacionado === TipoRelacionado.NOTA_EMPAQUE &&
-        [IdProceso.FACTURA, IdProceso.COTIZACION, IdProceso.ENTREGA_SIN_CARGO].includes(venta.idProceso!);
+        [IdProceso.FACTURA, IdProceso.COTIZACION, IdProceso.ENTREGA_SIN_CARGO, IdProceso.OBSEQUIO].includes(venta.idProceso!);
 
     if (!esFacturaDesdeNota || !venta.nroRelacionado) return null;
 
     const [notas]: any = await connection.query(
-        `SELECT id, estado, idCliente FROM ventas WHERE idProceso = ${IdProceso.NOTA_EMPAQUE} AND nroProceso = ? AND fechaBaja IS NULL ORDER BY id DESC LIMIT 1`,
+        `SELECT id, estado, idCliente, idEmpresa, idTComprobante FROM ventas WHERE idProceso = ${IdProceso.NOTA_EMPAQUE} AND nroProceso = ? AND fechaBaja IS NULL ORDER BY id DESC LIMIT 1`,
         [venta.nroRelacionado]
     );
     if (!Array.isArray(notas) || notas.length === 0)
@@ -3205,12 +3308,15 @@ async function ValidarFacturacionDeNotaEmpaque(connection, venta:Venta): Promise
 
     const nota = notas[0];
 
-    // Adelantos (oct-2026, F3): una NE con adelantos vinculados solo se factura con una Factura fiscal
-    // (A/B/C) por el SALDO. Cotización y Entrega sin cargo no cobran el adelanto: se bloquean (para
-    // usarlas hay que desvincular los adelantos de la nota).
+    // Adelantos (oct-2026, F3): una NE con adelantos vinculados se factura con una Factura fiscal (A/B/C)
+    // por el SALDO. Desde nov-2026 también puede cerrarse con una Cotización cuando los adelantos cubren
+    // el total (una factura fiscal por $0 no se puede emitir en ARCA): esa Cotización lleva el adelanto
+    // como línea negativa y queda en $0 (ver más abajo). La Entrega sin cargo no cobra el adelanto: se
+    // bloquea (para usarla hay que desvincular los adelantos de la nota).
     const adelantosNE = await AdelantosDeNE(connection, nota.id);
-    if (adelantosNE.length > 0 && venta.idProceso !== IdProceso.FACTURA)
-        return `La nota de empaque Nro ${venta.nroRelacionado} tiene adelantos facturados vinculados: solo se puede facturar con comprobante fiscal (Factura A/B/C). Para cotizarla o hacer una entrega sin cargo, desvinculá primero los adelantos en la nota.`;
+    if (adelantosNE.length > 0 && venta.idProceso !== IdProceso.FACTURA && venta.idProceso !== IdProceso.COTIZACION)
+        return `La nota de empaque Nro ${venta.nroRelacionado} tiene adelantos facturados vinculados: solo se puede facturar con comprobante fiscal (Factura A/B/C) o cerrar con Cotización si los adelantos cubren el total. Para hacer una entrega sin cargo o un obsequio, desvinculá primero los adelantos en la nota.`;
+    const cierreConAdelantos = adelantosNE.length > 0 && venta.idProceso === IdProceso.COTIZACION;
 
     if (nota.estado !== EstadoVenta.APROBADA) {
         let yaRelacionada = false;
@@ -3290,6 +3396,24 @@ async function ValidarFacturacionDeNotaEmpaque(connection, venta:Venta): Promise
         return lineasAdelanto.length > 0
             ? `La nota de empaque Nro ${venta.nroRelacionado} no tiene adelantos vinculados: la factura no puede llevar una línea de adelanto aplicado.`
             : null;
+    }
+
+    // Cierre con Cotización (nov-2026): los adelantos tienen que cubrir todo lo que se entrega. La línea de
+    // adelanto resta lo que vale la Cotización (no puede ser más de lo adelantado) y el total queda en $0.
+    if (cierreConAdelantos) {
+        for (const a of adelantosNE) {
+            if (Number(a.idEmpresa) !== Number(venta.idEmpresa))
+                return `El adelanto Nro ${a.nroProceso} se facturó con otra empresa (${a.empresa ?? a.idEmpresa}): la cotización de cierre tiene que ser de la misma empresa que el adelanto.`;
+        }
+        const adelantado = redondear2(adelantosNE.reduce((acc, a) => acc + Number(a.total ?? 0), 0));
+        if (lineasAdelanto.length !== 1)
+            return `La cotización de cierre tiene que llevar una sola línea de adelanto aplicado.`;
+        const aplicado = redondear2(-Number(lineasAdelanto[0].total ?? 0));
+        if (aplicado < -0.01 || aplicado > adelantado + 0.01)
+            return `El adelanto aplicado ($${aplicado}) no puede superar lo adelantado ($${adelantado}).`;
+        if (Math.abs(redondear2(Number(venta.total ?? 0))) >= 0.01)
+            return `Los adelantos no cubren el total de la nota de empaque Nro ${venta.nroRelacionado}: la cotización de cierre tiene que quedar en $0. Si queda saldo, facturalo con Factura A/B/C.`;
+        return null;
     }
 
     for (const a of adelantosNE) {

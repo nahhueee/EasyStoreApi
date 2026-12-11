@@ -160,6 +160,26 @@ export async function ValidarMotivoSinProductos(connection: PoolConnection, vent
         : `El motivo "${motivo}" no existe o está dado de baja. Elegí uno de la lista.`;
 }
 
+// Permiso POR USUARIO para la Factura de adelanto "sin productos o servicios" (2-dic-2026): solo quien tenga
+// usuarios.permiteFacturaSinProductos = 1 (en principio OMAR y GABRIELA, ver migración
+// 20261202200000_usuarios_permite_factura_sin_productos). Se lee de la base en cada emisión, no del token, para que
+// un cambio de permiso valga al instante. El front solo oculta el check: esta es la validación real.
+// Alcance: solo la Factura; la NC X sin productos no queda restringida. Mismo contrato de retorno que
+// ValidarMotivoSinProductos.
+export async function ValidarPermisoSinProductos(connection: PoolConnection, venta: Venta, usuario?: string): Promise<string | null> {
+    if (venta.idProceso !== IdProceso.FACTURA || !EsComprobanteSinProductos(venta)) return null;
+
+    const MENSAJE = 'Tu usuario no tiene permiso para emitir facturas sin productos o servicios.';
+    if (!usuario) return MENSAJE;
+
+    const [rows]: any = await connection.query(
+        "SELECT permiteFacturaSinProductos FROM usuarios WHERE usuario = ? LIMIT 1",
+        [usuario]
+    );
+    const habilitado = Array.isArray(rows) && rows.length > 0 && Number(rows[0].permiteFacturaSinProductos) === 1;
+    return habilitado ? null : MENSAJE;
+}
+
 function error(mensaje: string, idNE?: number): AppError {
     return new AppError(CodigoError.VALIDACION, mensaje, 409, { modulo: 'VentasAdelantos', metodo: 'GuardarAdelantosNE', idNE });
 }
@@ -205,6 +225,14 @@ export async function GuardarAdelantosNE(connection: PoolConnection, venta: Vent
     const tipos = new Set((filas as any[]).map(f => Number(f.tipoFactura)));
     if (empresas.size > 1 || tipos.size > 1)
         throw error('Los adelantos de una nota de empaque tienen que ser de la misma empresa y del mismo tipo de comprobante.', idNE);
+
+    // La NE se carga con la empresa y el comprobante con los que se va a facturar (nov-2026): con adelantos
+    // tienen que ser los del adelanto, porque el saldo se factura con esos mismos datos.
+    const [primero] = filas as any[];
+    if (venta.idEmpresa != null && Number(venta.idEmpresa) !== Number(primero.idEmpresa))
+        throw error('La nota de empaque tiene que ser de la misma empresa que los adelantos vinculados.', idNE);
+    if (venta.idTipoComprobante != null && Number(venta.idTipoComprobante) !== Number(primero.tipoFactura))
+        throw error('La nota de empaque tiene que tener el mismo tipo de comprobante que los adelantos vinculados.', idNE);
 
     const totalAdelantos = (filas as any[]).reduce((acc, f) => acc + Number(f.total), 0);
     if (venta.total != null && totalAdelantos > Number(venta.total) * COTA_SANIDAD_TOTAL_NE + 0.01)

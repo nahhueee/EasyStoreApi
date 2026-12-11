@@ -12,6 +12,10 @@ export enum IdProceso {
     NOTA_EMPAQUE = 7,
     ENTREGA_SIN_CARGO = 8,
     DEVOLUCION_ENTREGA = 9,
+    // Obsequio (dic-2026): sale de mercadería sin cargo a cualquier cliente, proceso aparte de la ESC
+    // para llevar un control más estricto. Ver HANDOFF-obsequio-y-restriccion-esc.md (D10-D18).
+    OBSEQUIO = 10,
+    DEVOLUCION_OBSEQUIO = 11,
 }
 
 /**
@@ -127,7 +131,18 @@ export function esProcesoDeCierre(idProceso?: number): boolean {
  * vencimiento (por eso esProcesoDeCierre, que usa ObtenerFechaVencimiento, no la incluye).
  */
 export function cierraRelacionado(idProceso?: number): boolean {
-    return esProcesoDeCierre(idProceso) || idProceso === IdProceso.ENTREGA_SIN_CARGO;
+    return esProcesoDeCierre(idProceso) || esProcesoSinCargo(idProceso);
+}
+
+/**
+ * Procesos de salida de mercadería SIN cargo (ESC y Obsequio): descuentan stock, no generan deuda ni
+ * cobro, usan comprobante 99 y quedan fuera de saldos/Fondos/estadísticas (no están en PROCESOS_CON_SALDO).
+ * Las devoluciones (9 y 11) NO van acá: son movimientos de entrada.
+ */
+export const PROCESOS_SIN_CARGO: readonly number[] = [IdProceso.ENTREGA_SIN_CARGO, IdProceso.OBSEQUIO];
+
+export function esProcesoSinCargo(idProceso?: number): boolean {
+    return idProceso !== undefined && PROCESOS_SIN_CARGO.includes(idProceso);
 }
 
 /**
@@ -319,8 +334,42 @@ export const SQL_PROCESOS_CON_SALDO = PROCESOS_CON_SALDO.join(', ');
  */
 export const TIPO_RELACIONADO_ENTREGA_SIN_CARGO = 'ENTREGA SIN CARGO';
 
+/**
+ * `tipoRelacionado` de la Devolución de obsequio (proceso 11). Igual que el de la ESC, NO está en TipoRelacionado
+ * a propósito (no debe mutar el estado del obsequio). Coincide con `procesos_venta.descripcion` del proceso 10, así
+ * ObtenerCantidadesAcreditadas* (que filtran por `venta.proceso`) funcionan sin ramas especiales.
+ */
+export const TIPO_RELACIONADO_OBSEQUIO = 'OBSEQUIO';
+
+/** Devolución de entrega (9) o de obsequio (11): movimientos de entrada contra una salida sin cargo. */
+/**
+ * Par de procesos de un circuito sin cargo (F4). 'obsequio' -> 10/11; cualquier otro valor
+ * (incluido undefined) -> Entrega sin cargo 8/9, para que quien no manda tipo siga igual que antes.
+ */
+export function ProcesosSinCargo(tipo?: string) {
+    return tipo === 'obsequio'
+        ? { emision: IdProceso.OBSEQUIO, devolucion: IdProceso.DEVOLUCION_OBSEQUIO, tipoRelacionado: TIPO_RELACIONADO_OBSEQUIO }
+        : { emision: IdProceso.ENTREGA_SIN_CARGO, devolucion: IdProceso.DEVOLUCION_ENTREGA, tipoRelacionado: TIPO_RELACIONADO_ENTREGA_SIN_CARGO };
+}
+
+export function esDevolucionSinCargo(idProceso?: number): boolean {
+    return idProceso === IdProceso.DEVOLUCION_ENTREGA || idProceso === IdProceso.DEVOLUCION_OBSEQUIO;
+}
+
 export enum MotivoEntregaSinCargo {
     EMBAJADOR = "EMBAJADOR",
     EVENTO = "EVENTO",
     OTRO = "OTRO",
 }
+
+/**
+ * Ids de la tabla `categorias_cliente` (son datos, no constantes del sistema: deben coincidir con la base
+ * y con CATEGORIA_CLIENTE del front, venta.constants.ts). La Entrega sin cargo solo se puede emitir a
+ * clientes de estas categorías (dic-2026, ver HANDOFF-obsequio-y-restriccion-esc.md). 12 PRESENTES y
+ * 15 REGALO / SPONSOR quedan afuera a propósito.
+ */
+export const CATEGORIA_CLIENTE = {
+    EMBAJADOR: 3,
+    ACUERDO: 4, // "ACUERDO / PREMIOS"
+} as const;
+export const CATEGORIAS_CON_ENTREGA_SIN_CARGO: readonly number[] = [CATEGORIA_CLIENTE.EMBAJADOR, CATEGORIA_CLIENTE.ACUERDO];

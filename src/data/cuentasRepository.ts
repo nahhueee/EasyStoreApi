@@ -6,7 +6,7 @@ import { CodigoError } from '../logger/CodigosError';
 import { CuentaCorriente, VentasClienteCuenta } from '../models/CuentaCorriente';
 import { MovimientoFondo } from '../models/MovimientoFondo';
 import { GetMetodoPago, AsegurarMetodoCobroCliente, GetIdFondoValoresAcreditar, GetIdFondoRetenciones, InsertValorAcreditar, InsertCheque, InsertRetencion } from './ventasRepository';
-import { SQL_PROCESOS_CON_SALDO, IdProceso, TIPO_RELACIONADO_ENTREGA_SIN_CARGO } from '../models/ventaEstados';
+import { SQL_PROCESOS_CON_SALDO, IdProceso, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_OBSEQUIO } from '../models/ventaEstados';
 
 // Retención sufrida (Ganancias/IIBB/SUSS) al cobrar. Hoy solo se habilita en la UI
 // para el método CHEQUE, pero vive desacoplada de `cheque` a propósito: es un
@@ -199,16 +199,16 @@ class CuentasRepository{
 
             const base = `
                 SELECT
-                    v.id, v.nroProceso, v.fecha, v.motivoEntrega, v.observacion,
+                    v.id, v.idProceso, v.nroProceso, v.fecha, v.motivoEntrega, v.observacion,
                     IFNULL(v.total, 0) AS total,
                     IFNULL((
                         SELECT SUM(d.total) FROM ventas d
-                        WHERE d.idProceso = ${IdProceso.DEVOLUCION_ENTREGA} AND d.fechaBaja IS NULL
-                            AND d.tipoRelacionado = '${TIPO_RELACIONADO_ENTREGA_SIN_CARGO}'
+                        WHERE d.idProceso = IF(v.idProceso = ${IdProceso.OBSEQUIO}, ${IdProceso.DEVOLUCION_OBSEQUIO}, ${IdProceso.DEVOLUCION_ENTREGA}) AND d.fechaBaja IS NULL
+                            AND d.tipoRelacionado = IF(v.idProceso = ${IdProceso.OBSEQUIO}, '${TIPO_RELACIONADO_OBSEQUIO}', '${TIPO_RELACIONADO_ENTREGA_SIN_CARGO}')
                             AND d.nroRelacionado = v.nroProceso AND d.idCliente = v.idCliente
                     ), 0) AS devuelto
                 FROM ventas v
-                WHERE v.idProceso = ${IdProceso.ENTREGA_SIN_CARGO} AND v.fechaBaja IS NULL
+                WHERE v.idProceso IN (${IdProceso.ENTREGA_SIN_CARGO}, ${IdProceso.OBSEQUIO}) AND v.fechaBaja IS NULL
                     ${filtro}`;
 
             const [rows] = await connection.query<any[]>(
@@ -227,6 +227,7 @@ class CuentasRepository{
                     const dev = parseFloat(r.devuelto) || 0;
                     return {
                         id: r.id,
+                        idProceso: r.idProceso,
                         nroProceso: r.nroProceso,
                         fecha: r.fecha,
                         motivoEntrega: r.motivoEntrega,

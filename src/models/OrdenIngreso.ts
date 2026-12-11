@@ -9,6 +9,12 @@ export class OrdenIngreso{
   alta: Date = new Date();
   baja: Date = new Date();
   estado: string = "";
+  articulo?: string;
+  cantArticulos?: number;
+  cantItems?: number;
+  unidadesPedidas?: number;
+  unidadesRecibidas?: number;
+  unidadesPendientes?: number;
   productos: ProductoOrden[] = [];
   recepcionesRevertir:any[]=[];
 

@@ -194,11 +194,14 @@ export class Material {
     id?:number;
     descripcion?:string;
     colores?:Color[] = []
+    // Baja lógica (ABM de catálogos): un material dado de baja no se ofrece para productos nuevos.
+    fechaBaja?:string | null;
 
     constructor(data?: any) {
         if (data) {
           this.id = data.id;
           this.descripcion = data.descripcion;
+          this.fechaBaja = data.fechaBaja;
         }
     }
 }
