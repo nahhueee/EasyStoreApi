@@ -10,7 +10,7 @@ import { CodigoError } from '../logger/CodigosError';
 import logger from '../log/loggerGeneral';
 import { Cliente } from '../models/Cliente';
 import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos, ValidarPermisoSinProductos } from './ventasAdelantos';
-import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, esProcesoSinCargo, esDevolucionSinCargo, ProcesosSinCargo, TIPO_RELACIONADO_OBSEQUIO, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS } from '../models/ventaEstados';
+import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, esProcesoSinCargo, esDevolucionSinCargo, ProcesosSinCargo, TIPO_RELACIONADO_OBSEQUIO, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS, SQL_IMPORTE_SIN_CARGO, SQL_PROCESOS_SIN_CARGO_Y_DEVOLUCION } from '../models/ventaEstados';
 import { TipoComprobante } from '../models/objFacturar';
 import { analizarTalle } from '../services/excelConciliacionService';
 import { FeEmisionesRepo } from './feEmisionesRepository';
@@ -170,6 +170,9 @@ class VentasRepository{
                 pv.descripcion AS proceso,
                 v.idProceso,
                 v.nroProceso,
+                -- Dic-2026: importe de ESC / Obsequio (+) y de sus devoluciones (-), para la columna "Sin cargo $" del
+                -- Excel. 0 en el resto de los procesos. En estas filas el servicio de Excel pone en 0 Venta/Cobrado/etc.
+                ${SQL_IMPORTE_SIN_CARGO} AS sin_cargo,
                 p.descripcion AS punto_venta,
                 CONCAT(
                     DATE_FORMAT(v.fecha, '%d/%m/%Y'),
@@ -410,7 +413,9 @@ class VentasRepository{
                 -- Solo comprobantes reales: excluye Presupuesto/Pedido/Nota de Empaque
                 -- aunque su estado final coincida en el string (ver comentario en
                 -- ObtenerReporteAcumulado).
-                AND v.idProceso IN (${IdProceso.FACTURA}, ${IdProceso.COTIZACION}, ${IdProceso.NOTA_CREDITO}, ${IdProceso.NOTA_DEBITO})
+                -- Dic-2026: también ESC / Obsequio y sus devoluciones (procesos 8-11), solo informativas: no suman a
+                -- Venta ni Cobrado, van en la columna "sin_cargo" (ver excelVentasService).
+                AND v.idProceso IN (${IdProceso.FACTURA}, ${IdProceso.COTIZACION}, ${IdProceso.NOTA_CREDITO}, ${IdProceso.NOTA_DEBITO}, ${SQL_PROCESOS_SIN_CARGO_Y_DEVOLUCION})
                 ${filtro}
                 ORDER BY v.fecha DESC, v.hora DESC;
             `
@@ -3126,8 +3131,8 @@ async function ValidarNotaEmpaqueDesdePedido(connection, venta: Venta): Promise<
 // Entrega sin cargo (ESC, oct-2026, ver HANDOFF-entrega-sin-cargo.md): reglas estructurales y
 // campos forzados del lado del backend, porque lo que arma el front es solo UI. Lanza AppError
 // (VALIDACION) si la venta no cumple; si cumple, deja la venta lista para insertar.
-//  - D8: solo se emite desde una Nota de Empaque (la validación de ítems/cliente/estado de la NE
-//    la hace ValidarFacturacionDeNotaEmpaque).
+//  - La Nota de Empaque es OPCIONAL (dic-2026, pedido del cliente: ESC y Obsequio se pueden emitir directo). Si viene
+//    una NE relacionada, la validación de ítems/cliente/estado la hace ValidarFacturacionDeNotaEmpaque.
 //  - D3: motivo obligatorio y dentro del enum.
 //  - No genera deuda ni cobro: sin pagos, sin comprobante fiscal, impaga = 0.
 //  - Se valoriza a precio de lista: sin descuento general, redondeo ni recargo por transferencia.
@@ -3136,9 +3141,6 @@ function NormalizarEntregaSinCargo(venta: Venta): void {
     const rechazar = (mensaje: string) => {
         throw new AppError(CodigoError.VALIDACION, mensaje, 400, { modulo: 'VentasRepository', metodo: 'NormalizarEntregaSinCargo' });
     };
-
-    if (venta.tipoRelacionado !== TipoRelacionado.NOTA_EMPAQUE || !venta.nroRelacionado)
-        rechazar(`${esObsequio ? 'Un obsequio' : 'Una entrega sin cargo'} solo se puede emitir a partir de una nota de empaque aprobada.`);
 
     // El Obsequio no lleva motivo (D14): se limpia por si el front lo mandara.
     if (esObsequio)

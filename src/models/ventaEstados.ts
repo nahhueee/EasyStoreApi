@@ -323,6 +323,19 @@ export const PROCESOS_CON_SALDO = [
 export const SQL_PROCESOS_CON_SALDO = PROCESOS_CON_SALDO.join(', ');
 
 /**
+ * Procesos "sin cargo" (dic-2026): ESC (8), Devolución de entrega (9), Obsequio (10) y Devolución de obsequio (11).
+ * Se muestran en el extracto de CC y en el Excel de ventas como información (columna "Sin cargo"), pero NUNCA
+ * suman a saldos: por eso esta lista NO se mezcla con PROCESOS_CON_SALDO. Las salidas suman y las devoluciones restan.
+ */
+export const PROCESOS_SALIDA_SIN_CARGO = [IdProceso.ENTREGA_SIN_CARGO, IdProceso.OBSEQUIO] as const;
+export const PROCESOS_DEVOLUCION_SIN_CARGO = [IdProceso.DEVOLUCION_ENTREGA, IdProceso.DEVOLUCION_OBSEQUIO] as const;
+export const SQL_PROCESOS_SALIDA_SIN_CARGO = PROCESOS_SALIDA_SIN_CARGO.join(', ');
+export const SQL_PROCESOS_DEVOLUCION_SIN_CARGO = PROCESOS_DEVOLUCION_SIN_CARGO.join(', ');
+export const SQL_PROCESOS_SIN_CARGO_Y_DEVOLUCION = `${SQL_PROCESOS_SALIDA_SIN_CARGO}, ${SQL_PROCESOS_DEVOLUCION_SIN_CARGO}`;
+/** Fragmento SQL (alias `v` = ventas): importe firmado de un proceso sin cargo (+ salida, - devolución, 0 el resto). */
+export const SQL_IMPORTE_SIN_CARGO = `CASE WHEN v.idProceso IN (${SQL_PROCESOS_SALIDA_SIN_CARGO}) THEN v.total WHEN v.idProceso IN (${SQL_PROCESOS_DEVOLUCION_SIN_CARGO}) THEN -v.total ELSE 0 END`;
+
+/**
  * Motivo de una Entrega sin cargo (columna `ventas.motivoEntrega`). Se persiste en BD, no
  * cambiar los valores sin migración. Debe coincidir con MOTIVO_ENTREGA_SIN_CARGO en el front.
  */

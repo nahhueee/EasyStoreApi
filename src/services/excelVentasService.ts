@@ -74,37 +74,44 @@ export async function crearExcelVentas(res1: any[], res2: any[], res3: any[], re
     { header: 'Montos de pago', key: 'montos', width: 40 },
     { header: 'Cant. prendas', key: 'cantidad_prendas', width: 15 },
     { header: 'Cant. servicios', key: 'cantidad_servicios', width: 15 },
-    { header: 'Facturante', key: 'facturante', width: 25 }
+    { header: 'Facturante', key: 'facturante', width: 25 },
+    { header: 'Sin cargo $', key: 'sin_cargo', width: 15 }
   ];
 
   res2.forEach(r => {
-    const cobrado = Number(r.cobrado);
-    const iva21 = Number(r.iva21);
+    // ESC / Obsequio y sus devoluciones (procesos 8-11, dic-2026): son solo informativas. Venta, Cobrado, etc. quedan
+    // en 0 (no son venta ni cobro) y el importe va en "Sin cargo $" (+ salida, - devolución). Las cantidades también
+    // en 0, para no inflar lo vendido: el detalle de prendas está en el Excel propio de entregas sin cargo / obsequios.
+    const esSinCargo = [8, 9, 10, 11].includes(Number(r.idProceso));
+    const cobrado = esSinCargo ? 0 : Number(r.cobrado);
+    const iva21 = esSinCargo ? 0 : Number(r.iva21);
 
     sheet2.addRow({
       ...r,
       cobrado,
-      venta: Number(r.venta),
-      servicio: Number(r.servicio),
-      des: Number(r.des),
-      ajuste: Number(r.ajuste),
-      adelanto: Number(r.adelanto ?? 0),
+      venta: esSinCargo ? 0 : Number(r.venta),
+      servicio: esSinCargo ? 0 : Number(r.servicio),
+      des: esSinCargo ? 0 : Number(r.des),
+      ajuste: esSinCargo ? 0 : Number(r.ajuste),
+      adelanto: esSinCargo ? 0 : Number(r.adelanto ?? 0),
       iva21,
       cobradoNeto: cobrado - iva21,
-      montos: formatearMontosPago(r.montos, Number(r.idProceso) === 3),
-      cantidad_prendas: Number(r.cantidad_prendas),
+      montos: esSinCargo ? '' : formatearMontosPago(r.montos, Number(r.idProceso) === 3),
+      metodos: esSinCargo ? '' : r.metodos,
+      cantidad_prendas: esSinCargo ? 0 : Number(r.cantidad_prendas),
       // Number(null) = 0, igual que cantidad_prendas: una venta sin servicios sale del
       // LEFT JOIN con NULL y se muestra 0, no vacío. Comportamiento heredado a propósito.
-      cantidad_servicios: Number(r.cantidad_servicios)
+      cantidad_servicios: esSinCargo ? 0 : Number(r.cantidad_servicios),
+      sin_cargo: Number(r.sin_cargo ?? 0)
     });
   });
 
-  // 21 columnas (A..U) desde que se agregó "Adelanto aplicado $" (antes 20, A..T). Si se suma otra columna
+  // 22 columnas (A..V) desde que se agregó "Sin cargo $" (antes 21, A..U). Si se suma otra columna
   // arriba hay que correr este rango: ExcelJS no valida que coincida con sheet2.columns,
   // simplemente deja la columna nueva afuera del filtro sin tirar error.
   sheet2.autoFilter = {
     from: 'A1',
-    to: 'U1'
+    to: 'V1'
   };
 
 
@@ -265,6 +272,7 @@ export async function crearExcelVentas(res1: any[], res2: any[], res3: any[], re
   sheet2.getColumn('iva21').numFmt = '$ #,##0.00';
   sheet2.getColumn('cobrado').numFmt = '$ #,##0.00';
   sheet2.getColumn('cobradoNeto').numFmt = '$ #,##0.00';
+  sheet2.getColumn('sin_cargo').numFmt = '$ #,##0.00;-$ #,##0.00';
   sheet4.getColumn('importe_neto').numFmt = '$ #,##0.00';
   // Entero con signo: una NC puede dejar la cantidad neta en negativo si en el período
   // se acreditó más de lo que se facturó (ej. NC de un servicio vendido el mes anterior).

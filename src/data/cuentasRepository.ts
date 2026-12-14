@@ -6,7 +6,7 @@ import { CodigoError } from '../logger/CodigosError';
 import { CuentaCorriente, VentasClienteCuenta } from '../models/CuentaCorriente';
 import { MovimientoFondo } from '../models/MovimientoFondo';
 import { GetMetodoPago, AsegurarMetodoCobroCliente, GetIdFondoValoresAcreditar, GetIdFondoRetenciones, InsertValorAcreditar, InsertCheque, InsertRetencion } from './ventasRepository';
-import { SQL_PROCESOS_CON_SALDO, IdProceso, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_OBSEQUIO } from '../models/ventaEstados';
+import { SQL_PROCESOS_CON_SALDO, SQL_PROCESOS_SIN_CARGO_Y_DEVOLUCION, SQL_PROCESOS_DEVOLUCION_SIN_CARGO, SQL_IMPORTE_SIN_CARGO, IdProceso, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_OBSEQUIO } from '../models/ventaEstados';
 
 // Retención sufrida (Ganancias/IIBB/SUSS) al cobrar. Hoy solo se habilita en la UI
 // para el método CHEQUE, pero vive desacoplada de `cheque` a propósito: es un
@@ -160,6 +160,7 @@ class CuentasRepository{
                     venta.estado = row['estado'];     
                     venta.referencia = row['referencia'];
                     venta.observaciones = row['observaciones'];
+                    venta.sinCargo = parseFloat(row['sinCargo']) || 0;
                    
                     ventas.push(venta);
                 }
@@ -274,6 +275,7 @@ class CuentasRepository{
                     venta.saldo = parseFloat(row['saldo']);
                     venta.estado = row['estado'];     
                     venta.referencia = row['referencia'];
+                    venta.sinCargo = parseFloat(row['sinCargo']) || 0;
                    
                     ventas.push(venta);
                 }
@@ -2122,7 +2124,8 @@ async function ObtenerQueryVentasCliente(filtros:any,esTotal:boolean,esReporte:b
                             'INICIAL' AS estado,
                             '' AS referencia,
                             '' AS observaciones,
-                            0 AS orden_tipo
+                            0 AS orden_tipo,
+                            0 AS sinCargo
 
                         FROM clientes c
                         WHERE c.id = ${filtros.cliente}
@@ -2169,7 +2172,8 @@ async function ObtenerQueryVentasCliente(filtros:any,esTotal:boolean,esReporte:b
                             -- (NC), pero la ND X cae en ESTE bucket (no es un idTComprobante IN
                             -- (3,8,13,100)), así que sin este cambio su motivo no se veía en el extracto.
                             COALESCE(v.observacion, '') AS observaciones,
-                            1 AS orden_tipo
+                            1 AS orden_tipo,
+                            0 AS sinCargo
                         FROM ventas v
                         LEFT JOIN ventas_factura vf ON vf.idVenta = v.id
                         LEFT JOIN tipos_comprobantes tc ON tc.id = v.idTComprobante
@@ -2228,7 +2232,8 @@ async function ObtenerQueryVentasCliente(filtros:any,esTotal:boolean,esReporte:b
                             -- orden de compra, ver observacion en ventas). Vacío para el resto
                             -- de las notas/comprobantes A FAVOR, que no cargan este campo.
                             COALESCE(v.observacion, '') AS observaciones,
-                            3 AS orden_tipo
+                            3 AS orden_tipo,
+                            0 AS sinCargo
                         FROM ventas v
                         LEFT JOIN ventas_factura vf ON vf.idVenta = v.id
                         LEFT JOIN tipos_comprobantes tc ON tc.id = v.idTComprobante
@@ -2267,7 +2272,8 @@ async function ObtenerQueryVentasCliente(filtros:any,esTotal:boolean,esReporte:b
                                     ''
                             END AS referencia,
                             r.observaciones AS observaciones,
-                            2 AS orden_tipo
+                            2 AS orden_tipo,
+                            0 AS sinCargo
 
                         FROM recibos r
                         LEFT JOIN ventas_pagos vp ON vp.idRecibo = r.id
@@ -2278,6 +2284,37 @@ async function ObtenerQueryVentasCliente(filtros:any,esTotal:boolean,esReporte:b
                         AND r.idCliente = ${filtros.cliente}
 
                         GROUP BY r.id, r.fecha, r.hora, r.total
+
+                        UNION ALL
+
+                        -- ================= ENTREGAS SIN CARGO / OBSEQUIOS (solo informativo) =================
+                        -- Dic-2026 (pedido del cliente): figuran en el extracto con el nombre del proceso pero NO suman al
+                        -- saldo (debe = haber = movimiento = 0). El importe va en "sinCargo": + en la ESC/Obsequio, - en su
+                        -- devolución. Lista aparte de SQL_PROCESOS_CON_SALDO a propósito: el saldo, Fondos y estadísticas no
+                        -- se enteran de estas filas.
+                        SELECT
+                            v.id,
+                            v.nroProceso,
+                            tp.descripcion AS proceso,
+                            CONCAT(DATE(v.fecha), ' ', TIME_FORMAT(v.hora, '%H:%i:%s')) AS fecha,
+                            CONCAT(tp.descripcion, ' ', LPAD(9999, 4, '0'), '-', LPAD(COALESCE(v.nroProceso, 0), 8, '0')) AS comprobante,
+                            tp.descripcion AS tipo,
+                            0 AS debe,
+                            0 AS haber,
+                            0 AS movimiento,
+                            'SIN CARGO' AS estado,
+                            CASE
+                                WHEN v.idProceso IN (${SQL_PROCESOS_DEVOLUCION_SIN_CARGO}) THEN CONCAT(v.tipoRelacionado, ' # ', v.nroRelacionado)
+                                ELSE '--'
+                            END AS referencia,
+                            COALESCE(v.observacion, '') AS observaciones,
+                            4 AS orden_tipo,
+                            ${SQL_IMPORTE_SIN_CARGO} AS sinCargo
+                        FROM ventas v
+                        LEFT JOIN procesos_venta tp ON tp.id = v.idProceso
+                        WHERE v.fechaBaja IS NULL
+                        AND v.idCliente = ${filtros.cliente}
+                        AND v.idProceso IN (${SQL_PROCESOS_SIN_CARGO_Y_DEVOLUCION})
                     ) m
                 ) movimientos
                 WHERE 1 = 1
