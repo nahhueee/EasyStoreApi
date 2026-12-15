@@ -74,6 +74,11 @@ import { Color, TallesProducto } from "./Producto";
     fechaAprobacion?:Date;
     usuarioModificacion?:string;
     fechaModificacion?:Date;
+    // Registro de diferencias de la NE contra su Pedido/Presupuesto de origen (dic-2026, solo NE):
+    // flag y detalle (JSON) calculados en cada guardado. Ver migracion
+    // 20261214120000_add_diferencias_origen_ventas y ventasDiferenciasOrigen.ts.
+    modificadaRespectoOrigen?:boolean;
+    diferenciasOrigen?:string;
     // Texto libre a nivel de venta (ej. motivo de una Nota de Crédito sin
     // productos: "Adelanto de producción"/"Saldo orden de compra"). Ver
     // migración 20260719120000_add_observacion_ventas.

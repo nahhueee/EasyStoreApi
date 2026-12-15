@@ -10,6 +10,7 @@ import { CodigoError } from '../logger/CodigosError';
 import logger from '../log/loggerGeneral';
 import { Cliente } from '../models/Cliente';
 import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos, ValidarPermisoSinProductos } from './ventasAdelantos';
+import { Contenido, ContenidoDeVenta, DecidirRegistroOrigen } from './ventasDiferenciasOrigen';
 import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, esProcesoSinCargo, esDevolucionSinCargo, ProcesosSinCargo, TIPO_RELACIONADO_OBSEQUIO, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS, SQL_IMPORTE_SIN_CARGO, SQL_PROCESOS_SIN_CARGO_Y_DEVOLUCION } from '../models/ventaEstados';
 import { TipoComprobante } from '../models/objFacturar';
 import { analizarTalle } from '../services/excelConciliacionService';
@@ -1081,6 +1082,8 @@ class VentasRepository{
         venta.fechaAprobacion = row['fechaAprobacion'] ? moment(row['fechaAprobacion']).toDate() : undefined;
         venta.usuarioModificacion = row['usuarioModificacion'] ?? undefined;
         venta.fechaModificacion = row['fechaModificacion'] ? moment(row['fechaModificacion']).toDate() : undefined;
+        venta.modificadaRespectoOrigen = row['modificadaRespectoOrigen'] == 1;
+        venta.diferenciasOrigen = row['diferenciasOrigen'] ?? undefined;
         venta.idListaPrecio = row['idLista'];
         venta.idEmpresa = row['idEmpresa'];
         venta.empresa = row['empresa'];
@@ -1358,6 +1361,9 @@ class VentasRepository{
                 await InsertServicioVenta(connection, element);
             }
         }
+
+        // Registro de diferencias de la NE contra su Pedido/Presupuesto de origen (dic-2026).
+        await RegistrarDiferenciasOrigen(connection, venta);
 
         //insertamos los datos de la factura de la venta
         if(venta.factura){
@@ -1851,6 +1857,9 @@ class VentasRepository{
                 await InsertServicioVenta(connection, element);
             }
         }
+
+        // Registro de diferencias de la NE contra su Pedido/Presupuesto de origen (dic-2026).
+        await RegistrarDiferenciasOrigen(connection, venta);
 
         //insertamos los datos de la factura de la venta
         if(venta.factura){
@@ -3062,13 +3071,13 @@ async function ValidarFacturacionDePedido(connection, venta:Venta): Promise<stri
     return null;
 }
 
-// Nota de Empaque armada desde un Pedido (nov-2026): la NE es una conversión FIEL del Pedido, igual que
-// la Factura lo es de la NE (el bloqueo del front es solo UI). Reglas, con lock de la fila del Pedido:
+// Nota de Empaque armada desde un Pedido (nov-2026). Reglas, con lock de la fila del Pedido:
 //  1. El Pedido tiene que estar Aprobado. Excepción: re-guardado de la misma NE que ya lo relacionó
 //     (el Pedido quedó Relacionado). Esto corta que dos NE tomen el mismo Pedido.
-//  2. Mismo cliente que el Pedido y mismos ítems (producto + cantidad + talles) y servicios. No se
-//     compara el precio. Para cambiar algo se da de baja la NE (el Pedido vuelve a Aprobado) o se
-//     corrige el Pedido antes. null si está OK, o el mensaje de error si no.
+//  2. Mismo cliente que el Pedido. null si está OK, o el mensaje de error si no.
+// Los ítems YA NO se validan (dic-2026): la NE puede diferir del Pedido (cantidades, talles, ítems)
+// y esa diferencia queda registrada en la propia NE - ver RegistrarDiferenciasOrigen. Antes era
+// copia fiel y se rechazaba con 409 cualquier cambio de ítems.
 async function ValidarNotaEmpaqueDesdePedido(connection, venta: Venta): Promise<string | null> {
     const esNotaDesdePedido =
         venta.idProceso === IdProceso.NOTA_EMPAQUE && venta.tipoRelacionado === TipoRelacionado.PEDIDO;
@@ -3098,34 +3107,49 @@ async function ValidarNotaEmpaqueDesdePedido(connection, venta: Venta): Promise<
     if (Number(pedido.idCliente ?? 0) !== Number(venta.cliente?.id ?? 0))
         return `El cliente no coincide con el del pedido Nro ${venta.nroRelacionado}. La nota de empaque se arma para el mismo cliente del pedido.`;
 
-    const mensajeItems = `Los ítems no coinciden con el pedido Nro ${venta.nroRelacionado}. La nota de empaque es una copia fiel del pedido: si hay que cambiar algo, corrija el pedido o dé de baja la nota y vuelva a armarla.`;
-    const [lineasOrigen]: any = await connection.query(
-        "SELECT idProducto, cantidad, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10 FROM ventas_productos WHERE idVenta = ?", [pedido.id]);
-    const [serviciosOrigen]: any = await connection.query(
-        "SELECT idServicio, cantidad FROM ventas_servicios WHERE idVenta = ?", [pedido.id]);
-    const enviados = venta.productos ?? [];
-    const serviciosEnviados = venta.servicios ?? [];
-    if (enviados.length !== (lineasOrigen as any[]).length || serviciosEnviados.length !== (serviciosOrigen as any[]).length)
-        return mensajeItems;
-
-    // Comparación por contenido, no por orden (el front puede reordenar la grilla).
-    const contenidoCoincide = (origen: any[], recibidos: any[], clave: (x: any) => string): boolean => {
-        const esperados = new Map<string, number>();
-        for (const o of origen) esperados.set(clave(o), (esperados.get(clave(o)) ?? 0) + 1);
-        for (const r of recibidos) {
-            const restantes = esperados.get(clave(r));
-            if (!restantes) return false;
-            esperados.set(clave(r), restantes - 1);
-        }
-        return true;
-    };
-    const claveProducto = (x: any) =>
-        `${x.idProducto ?? 'null'}|${Number(x.cantidad ?? 0)}|${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(i => Number(x[`t${i}`] ?? 0)).join(',')}`;
-    const claveServicio = (x: any) => `${x.idServicio ?? 'null'}|${Number(x.cantidad ?? 0)}`;
-    if (!contenidoCoincide(lineasOrigen, enviados, claveProducto) || !contenidoCoincide(serviciosOrigen, serviciosEnviados, claveServicio))
-        return mensajeItems;
-
     return null;
+}
+
+// Registro de diferencias de la NE contra su origen (Pedido/Presupuesto), dic-2026. Carga el
+// contenido vigente del origen (el mas reciente sin baja con ese nroProceso). null si el tipo no es
+// Pedido/Presupuesto o si no se encuentra; la decision de que hacer en cada caso es de
+// DecidirRegistroOrigen (ventasDiferenciasOrigen.ts, pura y probada sin base).
+async function CargarContenidoOrigen(connection, tipoRelacionado?: string, nroRelacionado?: number): Promise<{ origen: { tipo: string; nro: number }; contenido: Contenido } | null> {
+    const idProcesoOrigen = tipoRelacionado === TipoRelacionado.PEDIDO ? IdProceso.PEDIDO
+        : tipoRelacionado === TipoRelacionado.PRESUPUESTO ? IdProceso.PRESUPUESTO
+        : null;
+    if (idProcesoOrigen === null || !nroRelacionado) return null;
+    const [filas]: any = await connection.query(
+        "SELECT id FROM ventas WHERE idProceso = ? AND nroProceso = ? AND fechaBaja IS NULL ORDER BY id DESC LIMIT 1",
+        [idProcesoOrigen, nroRelacionado]
+    );
+    const idOrigen = filas?.[0]?.id;
+    if (!idOrigen) return null;
+    const productos = await ObtenerProductosVenta(connection, idOrigen, idProcesoOrigen);
+    const servicios = await ObtenerServiciosVenta(connection, idOrigen);
+    return { origen: { tipo: tipoRelacionado!, nro: Number(nroRelacionado) }, contenido: ContenidoDeVenta({ productos, servicios }) };
+}
+
+// Persiste, en la propia NE, si difiere de su Pedido/Presupuesto de origen y en que. Se llama dentro
+// de la transaccion de AgregarBody/ModificarBody despues de guardar los items; solo actua sobre
+// Notas de Empaque. Se recalcula en cada guardado. Si el origen no se encuentra no falla ni toca
+// lo ya guardado.
+async function RegistrarDiferenciasOrigen(connection, venta: Venta): Promise<void> {
+    if (venta.idProceso !== IdProceso.NOTA_EMPAQUE || !venta.id) return;
+    const origen = await CargarContenidoOrigen(connection, venta.tipoRelacionado, venta.nroRelacionado);
+    const decision = DecidirRegistroOrigen({
+        tipoRelacionado: venta.tipoRelacionado,
+        nroRelacionado: venta.nroRelacionado,
+        origen,
+        actual: ContenidoDeVenta(venta),
+    });
+    if (decision.accion === 'omitir') return;
+    const modificada = decision.accion === 'registrar' ? decision.modificada : 0;
+    const diferencias = decision.accion === 'registrar' ? decision.diferencias : null;
+    await connection.query(
+        "UPDATE ventas SET modificadaRespectoOrigen = ?, diferenciasOrigen = ? WHERE id = ?",
+        [modificada, diferencias, venta.id]
+    );
 }
 
 // Entrega sin cargo (ESC, oct-2026, ver HANDOFF-entrega-sin-cargo.md): reglas estructurales y
