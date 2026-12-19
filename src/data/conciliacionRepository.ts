@@ -144,7 +144,7 @@ class ConciliacionRepository {
                     -- Presupuesto/Pedido/Nota de Empaque) y para ventas sin origen.
                     vo.fechaEntrega                                 AS fechaEntrega,
 
-                    IF(v.idProceso = ${IdProceso.NOTA_CREDITO}, prendas.cantidad_prendas * -1, prendas.cantidad_prendas) AS cantPrendas,
+                    IF((IFNULL(v.sinMovimientoStock, 0) = 1 OR IFNULL(vfo.sinMovimientoStock, 0) = 1), 0, IF(v.idProceso = ${IdProceso.NOTA_CREDITO}, prendas.cantidad_prendas * -1, prendas.cantidad_prendas)) AS cantPrendas,
                     IF(v.idProceso = ${IdProceso.NOTA_CREDITO}, servicios.cantidad_servicios * -1, servicios.cantidad_servicios) AS cantServicios,
 
                     IF(v.idProceso = ${IdProceso.NOTA_CREDITO},
@@ -280,6 +280,16 @@ class ConciliacionRepository {
                                         WHEN 'PEDIDO' THEN ${IdProceso.PEDIDO}
                                         WHEN 'NOTA DE EMPAQUE' THEN ${IdProceso.NOTA_EMPAQUE}
                                       END
+
+                -- Venta sin movimiento de stock (dic-2026): ella misma o, si es una NC, la Factura/Cotización
+                -- que anula. Esas unidades no salieron del depósito: no cuentan como prendas ni tienen costo.
+                LEFT JOIN ventas vfo
+                    ON v.idProceso = ${IdProceso.NOTA_CREDITO}
+                   AND vfo.nroProceso = v.nroRelacionado
+                   AND vfo.idProceso = CASE v.tipoRelacionado
+                                         WHEN 'FACTURA' THEN ${IdProceso.FACTURA}
+                                         WHEN 'COTIZACION' THEN ${IdProceso.COTIZACION}
+                                       END
 
                 -- Condición de venta: 'Cuenta corriente' si algún pago de la venta es CC.
                 LEFT JOIN (
@@ -447,6 +457,7 @@ class ConciliacionRepository {
                     -- es anterior a esta funcionalidad o si el talle no tenía costo cargado
                     -- en ese momento - nunca se reconstruye con el costo actual del maestro.
                     vp.costoUnitario                         AS costoUnitario,
+                    IF((IFNULL(v.sinMovimientoStock, 0) = 1 OR IFNULL(vfo.sinMovimientoStock, 0) = 1), 1, 0) AS sinMovStock,
                     prod.codigo                              AS codigoArticulo,
                     prod.nombre                              AS descripcion,
                     tp.descripcion                           AS producto,
@@ -468,6 +479,15 @@ class ConciliacionRepository {
                 LEFT JOIN generos g            ON g.id = prod.idGenero
                 LEFT JOIN colores col          ON col.id = prod.idColor
                 LEFT JOIN temporadas temp      ON temp.id = prod.idTemporada
+                -- Venta sin movimiento de stock (dic-2026): ella misma o, si es una NC, la Factura/Cotización
+                -- que anula. Esas unidades no salieron del depósito: no cuentan como prendas ni tienen costo.
+                LEFT JOIN ventas vfo
+                    ON v.idProceso = ${IdProceso.NOTA_CREDITO}
+                   AND vfo.nroProceso = v.nroRelacionado
+                   AND vfo.idProceso = CASE v.tipoRelacionado
+                                         WHEN 'FACTURA' THEN ${IdProceso.FACTURA}
+                                         WHEN 'COTIZACION' THEN ${IdProceso.COTIZACION}
+                                       END
                 -- Corrección tanda "M, L sin desglose" (21/09/2026): t1..t10 son posiciones
                 -- FIJAS de la grilla completa del producto, no de vp.talles (que solo
                 -- lista los talles con movimiento) - ver analizarTalle() en
@@ -511,6 +531,7 @@ class ConciliacionRepository {
                     NULL                                      AS codigosBarraPorTalle,
                     -- Un ítem no catalogado no tiene talles_producto detrás - nunca costo.
                     NULL                                      AS costoUnitario,
+                    0                                         AS sinMovStock,
                     NULL                                      AS codigoArticulo,
                     -- Snapshot del ítem no catalogado (§6.2 del handoff) - no hay JOIN a
                     -- productos_presupuesto acá a propósito, el nombre queda fijado al
@@ -543,6 +564,7 @@ class ConciliacionRepository {
                     NULL                                       AS codigosBarraPorTalle,
                     -- Servicio: no tiene costo cargable hoy (§Fase3 del handoff B4-209).
                     NULL                                       AS costoUnitario,
+                    0                                          AS sinMovStock,
                     s.codigo                                  AS codigoArticulo,
                     -- Mismo fallback que ObtenerReporteServicios: un idServicio huérfano
                     -- (borrado del catálogo) sigue apareciendo, no desaparece del detalle.

@@ -603,6 +603,9 @@ export async function crearExcelConciliacion(
         // sentido para líneas de Producto (catálogo) - vacío en No catalogado/Servicio.
         { header: 'Talle desglosado', key: 'talleDesglosado', width: 14 },
         { header: 'Cantidad', key: 'cantidad', width: 10 },
+        // Venta sin movimiento de stock (dic-2026): la cantidad va en 0 y sin costo (la mercadería no salió); el
+        // importe se informa igual porque es plata facturada. Marca para poder filtrarlas.
+        { header: 'Sin mov. stock', key: 'sinMovStock', width: 12 },
 
         { header: 'Precio de lista unit.', key: 'precioListaUnit', width: 16 },
         { header: 'Desc. (%)', key: 'pctDesc', width: 10 },
@@ -1629,7 +1632,9 @@ function valorizarComprobante(cabecera: any, lineasCrudas: any[], formatoLargo: 
         // se multiplica por la cantidad de la línea para tener el total a repartir si
         // hace falta explotar por talle. null (no 0) si no hay costo cargado - nunca se
         // inventa ni se cae a el costo actual del maestro.
-        const costoUnitario = l.costoUnitario != null ? Number(l.costoUnitario) : null;
+        // Venta sin movimiento de stock (o NC de una): las unidades no salieron, no hay costo que informar.
+        const sinMovStock = Number(l.sinMovStock) === 1;
+        const costoUnitario = (!sinMovStock && l.costoUnitario != null) ? Number(l.costoUnitario) : null;
         const costoTotalLinea = costoUnitario != null ? round2(costoUnitario * cantidad) : null;
 
         const filaBase = {
@@ -1655,6 +1660,7 @@ function valorizarComprobante(cabecera: any, lineasCrudas: any[], formatoLargo: 
             // margen/margenPct se completan más abajo también, junto con el signo de NC.
             costoUnitario,
             costoTotal: costoTotalLinea,
+            sinMovStock: sinMovStock ? 'Sí' : '',
         };
 
         // §7: grano de la hoja - default 1 fila por línea de ventas_productos.
@@ -1681,7 +1687,7 @@ function valorizarComprobante(cabecera: any, lineasCrudas: any[], formatoLargo: 
             }
         }
         const skuCompuesto = `${l.codigoArticulo ?? ''}-${l.color ?? ''}`;
-        const explota = formatoLargo && l.tipoItem === 'Producto' && infoTalle.tipo === 'desglosado';
+        const explota = formatoLargo && l.tipoItem === 'Producto' && infoTalle.tipo === 'desglosado' && !sinMovStock;
 
         if (!explota) {
             // Corrección R2 tanda 3, fix 1: en formato largo cada fila es UN talle,
@@ -1709,7 +1715,9 @@ function valorizarComprobante(cabecera: any, lineasCrudas: any[], formatoLargo: 
                 talleDesglosado,
                 // 'Adelanto' (línea derivada de la factura final por saldo): el importe se
                 // valoriza con cantidad 1 (arriba) pero se informa cantidad 0 - no es mercadería.
-                cantidad: l.tipoItem === 'Adelanto' ? 0 : cantidad,
+                cantidad: (l.tipoItem === 'Adelanto' || sinMovStock) ? 0 : cantidad,
+                // Para el recálculo de precio unitario de listas netas (la cantidad informada va en 0).
+                cantidadReal: cantidad,
             });
             return;
         }
@@ -1839,7 +1847,7 @@ function valorizarComprobante(cabecera: any, lineasCrudas: any[], formatoLargo: 
     if (esListaPrecioNeto(cabecera.idListaVenta)) {
         filas.forEach(f => {
             if (f.idLinea == null) return; // pseudolíneas: sin precio/descuento
-            const cant = Number(f.cantidad) || 0;
+            const cant = Number(f.cantidadReal ?? f.cantidad) || 0;
             const unitarioNeto = cant !== 0 ? f.importeNeto / cant : null;
             f.precioListaUnit = unitarioNeto;
             f.precioUnitNeto = unitarioNeto;
