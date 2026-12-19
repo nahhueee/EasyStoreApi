@@ -5,7 +5,7 @@
 import { PoolConnection } from 'mysql2/promise';
 import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
-import { IdProceso, TipoItemVenta } from '../models/ventaEstados';
+import { IdProceso, TipoItemVenta, DESCRIPCION_ITEM_ADELANTO, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA } from '../models/ventaEstados';
 import { TipoComprobante } from '../models/objFacturar';
 import { AdelantoVenta, Venta } from '../models/Venta';
 
@@ -17,8 +17,9 @@ const COMPROBANTES_NC_FISCAL = [3, 8, 13];
 const COTA_SANIDAD_TOTAL_NE = 1.21;
 
 // Criterio ÚNICO de "factura de adelanto" (alias `v` = ventas): Factura fiscal ya emitida, con
-// UNA sola línea no catalogada y sin servicios (así la deja el check "Sin productos o servicios"
-// de addmod-ventas), con uno de los motivos de motivos_sin_productos, sin baja y sin NC fiscal asociada.
+// UNA O MÁS líneas, todas no catalogadas (desde dic-2026 el adelanto puede detallar varios artículos con cantidad y
+// precio unitario; los adelantos de una sola línea anteriores siguen cumpliendo), sin servicios, sin documento
+// relacionado (así la deja el check "Sin productos o servicios" de addmod-ventas), con uno de los motivos de motivos_sin_productos, sin baja y sin NC fiscal asociada.
 // El motivo se cruza SIN filtrar motivos_sin_productos.fechaBaja a propósito: dar de baja un motivo solo deja de
 // ofrecerlo, no le quita a los adelantos ya emitidos su condición de adelanto. No lleva parámetros `?`.
 const SQL_ES_ADELANTO = `
@@ -26,8 +27,9 @@ const SQL_ES_ADELANTO = `
     AND v.fechaBaja IS NULL
     AND v.observacion IN (SELECT descripcion FROM motivos_sin_productos)
     AND EXISTS (SELECT 1 FROM ventas_factura vf0 WHERE vf0.idVenta = v.id)
-    AND (SELECT COUNT(*) FROM ventas_productos vp WHERE vp.idVenta = v.id) = 1
-    AND (SELECT COUNT(*) FROM ventas_productos vp WHERE vp.idVenta = v.id AND vp.tipoItem = '${TipoItemVenta.PRESUPUESTO}') = 1
+    AND IFNULL(v.nroRelacionado, 0) = 0
+    AND EXISTS (SELECT 1 FROM ventas_productos vp WHERE vp.idVenta = v.id)
+    AND NOT EXISTS (SELECT 1 FROM ventas_productos vp WHERE vp.idVenta = v.id AND vp.tipoItem <> '${TipoItemVenta.PRESUPUESTO}')
     AND NOT EXISTS (SELECT 1 FROM ventas_servicios vs WHERE vs.idVenta = v.id)
     AND NOT EXISTS (
         SELECT 1 FROM ventas nc
@@ -133,7 +135,7 @@ function EsComprobanteSinProductos(venta: Venta): boolean {
         return venta.idTipoComprobante === TipoComprobante.NC_X && productos.length === 0 && servicios.length === 0;
 
     if (venta.idProceso === IdProceso.FACTURA)
-        return !venta.nroRelacionado && productos.length === 1 && productos[0].tipoItem === TipoItemVenta.PRESUPUESTO && servicios.length === 0;
+        return !venta.nroRelacionado && productos.length >= 1 && productos.every(p => p.tipoItem === TipoItemVenta.PRESUPUESTO) && servicios.length === 0;
 
     return false;
 }
@@ -158,6 +160,35 @@ export async function ValidarMotivoSinProductos(connection: PoolConnection, vent
     return motivo.trim() === ''
         ? 'Elegí un motivo para el comprobante sin productos o servicios.'
         : `El motivo "${motivo}" no existe o está dado de baja. Elegí uno de la lista.`;
+}
+
+// Líneas de la Factura de adelanto (dic-2026): cada una con descripción, cantidad y precio unitario válidos. El
+// front ya lo controla, pero el POST se puede armar a mano. No admite las descripciones reservadas de las líneas
+// derivadas (adelanto aplicado / recargo por transferencia): los reportes las usan para reconocerlas.
+// ventas_productos.descripcion es VARCHAR(150). Mismo contrato de retorno que ValidarMotivoSinProductos.
+const MAX_DESCRIPCION_LINEA = 150;
+
+export async function ValidarLineasSinProductos(venta: Venta): Promise<string | null> {
+    if (venta.idProceso !== IdProceso.FACTURA || !EsComprobanteSinProductos(venta)) return null;
+
+    const reservadas = [DESCRIPCION_ITEM_ADELANTO, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA].map(d => d.trim().toLowerCase());
+    const lineas = venta.productos ?? [];
+    for (let i = 0; i < lineas.length; i++) {
+        const linea: any = lineas[i];
+        const n = i + 1;
+        const descripcion = String(linea.descripcion ?? linea.nomProducto ?? '').trim();
+        const cantidad = Number(linea.cantidad);
+        const unitario = Number(linea.unitario);
+        const total = Number(linea.total);
+
+        if (descripcion === '') return `La línea ${n} del comprobante no tiene descripción.`;
+        if (descripcion.length > MAX_DESCRIPCION_LINEA) return `La descripción de la línea ${n} supera los ${MAX_DESCRIPCION_LINEA} caracteres.`;
+        if (reservadas.includes(descripcion.toLowerCase())) return `La descripción "${descripcion}" está reservada por el sistema: usá otra en la línea ${n}.`;
+        if (!(cantidad > 0)) return `La cantidad de la línea ${n} tiene que ser mayor a cero.`;
+        if (!(unitario > 0)) return `El precio unitario de la línea ${n} tiene que ser mayor a cero.`;
+        if (!(Math.abs(cantidad * unitario - total) <= 0.01)) return `El total de la línea ${n} no coincide con cantidad por precio unitario.`;
+    }
+    return null;
 }
 
 // Permiso POR USUARIO para la Factura de adelanto "sin productos o servicios" (2-dic-2026): solo quien tenga

@@ -10,7 +10,7 @@ import { CodigoError } from '../logger/CodigosError';
 import logger from '../log/loggerGeneral';
 import { Cliente } from '../models/Cliente';
 import { ValidarSinMovimientoStock, NotaCreditoSobreFacturaSinStock, AdmiteSinMovimientoStock } from './ventasSinStock';
-import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos, ValidarPermisoSinProductos } from './ventasAdelantos';
+import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos, ValidarPermisoSinProductos, ValidarLineasSinProductos } from './ventasAdelantos';
 import { Contenido, ContenidoDeVenta, DecidirRegistroOrigen } from './ventasDiferenciasOrigen';
 import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, esProcesoSinCargo, esDevolucionSinCargo, ProcesosSinCargo, TIPO_RELACIONADO_OBSEQUIO, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS, SQL_IMPORTE_SIN_CARGO, SQL_PROCESOS_SIN_CARGO_Y_DEVOLUCION } from '../models/ventaEstados';
 import { TipoComprobante } from '../models/objFacturar';
@@ -1422,6 +1422,7 @@ class VentasRepository{
             ?? await ValidarFacturacionDePedido(connection, venta)
             ?? await ValidarNotaCreditoSobreAdelanto(connection, venta)
             ?? await ValidarMotivoSinProductos(connection, venta)
+            ?? await ValidarLineasSinProductos(venta)
             ?? await ValidarPermisoSinProductos(connection, venta, usuario)
             ?? await ValidarSinMovimientoStock(connection, venta, usuario);
         if (errorPresupuesto) {
@@ -1971,6 +1972,7 @@ class VentasRepository{
             ?? (await ValidarFacturacionDePedido(connection, venta))
             ?? (await ValidarNotaCreditoSobreAdelanto(connection, venta))
             ?? (await ValidarMotivoSinProductos(connection, venta))
+            ?? (await ValidarLineasSinProductos(venta))
             ?? (await ValidarPermisoSinProductos(connection, venta, usuario))
             ?? (await ValidarSinMovimientoStock(connection, venta, usuario));
     }
