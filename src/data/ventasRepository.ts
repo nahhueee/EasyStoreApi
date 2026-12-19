@@ -9,6 +9,7 @@ import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
 import logger from '../log/loggerGeneral';
 import { Cliente } from '../models/Cliente';
+import { ValidarSinMovimientoStock, NotaCreditoSobreFacturaSinStock, AdmiteSinMovimientoStock } from './ventasSinStock';
 import { AdelantosDisponibles, AdelantosDeNE, AdelantosDeNEPorNro, GuardarAdelantosNE, ValidarNotaCreditoSobreAdelanto, ValidarMotivoSinProductos, ValidarPermisoSinProductos } from './ventasAdelantos';
 import { Contenido, ContenidoDeVenta, DecidirRegistroOrigen } from './ventasDiferenciasOrigen';
 import { ResolverEstadoRelacionado, IdProceso, EstadoVenta, puedeDarseDeBaja, TipoItemVenta, TipoRelacionado, esProcesoDeCierre, esProcesoSinCargo, esDevolucionSinCargo, ProcesosSinCargo, TIPO_RELACIONADO_OBSEQUIO, puedeEditarseNotaEmpaque, SQL_METODO_PAGO_CASE, SQL_LISTA_PRECIO_NETO, SQL_PUNTO_VENTA_COMPROBANTE, SQL_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_RECARGO_TRANSFERENCIA, DESCRIPCION_ITEM_ADELANTO, MotivoEntregaSinCargo, CATEGORIAS_CON_ENTREGA_SIN_CARGO, TIPO_RELACIONADO_ENTREGA_SIN_CARGO, ESTADOS_PRE_CERRADOS, SQL_IMPORTE_SIN_CARGO, SQL_PROCESOS_SIN_CARGO_Y_DEVOLUCION } from '../models/ventaEstados';
@@ -1100,6 +1101,7 @@ class VentasRepository{
         venta.estado = row['estado'];
         venta.observacion = row['observacion'];
         venta.motivoEntrega = row['motivoEntrega'];
+        venta.sinMovimientoStock = row['sinMovimientoStock'] == 1;
         venta.impaga = row['impaga'];
         // Regularizacion correlatividad ARCA (sep-2026, ver migracion 20260922120000):
         // viaja en el mismo SELECT v.* pero CompletarObjeto() arma el objeto Venta a mano
@@ -1196,6 +1198,17 @@ class VentasRepository{
     // porque ahi la venta se persiste ANTES de que ARCA apruebe el CAE - venta.factura
     // todavia no existe en ese punto, pero el stock se tiene que descontar igual.
     private async AgregarBody(connection: PoolConnection, venta:Venta, usuario: string, facturando: boolean = !!venta.factura, permitirNegativo: boolean = false): Promise<string> {
+        // Factura sin movimiento de stock (dic-2026): permiso y forma validados acá, en el cuerpo compartido, para
+        // cubrir también un POST armado a mano. En Regularizar (permitirNegativo) NO se valida el permiso: el CAE
+        // ya es real y tiene que quedar registrado pase lo que pase (mismo criterio que las reservas de stock).
+        if (!permitirNegativo) {
+            const errorSinStock = await ValidarSinMovimientoStock(connection, venta, usuario);
+            if (errorSinStock) throw new AppError(CodigoError.VALIDACION, errorSinStock, 409, { modulo: 'VentasRepository', metodo: 'AgregarBody' });
+        }
+        // No mueve stock ni valida reservas: la factura marcada, y la NC cuya factura original lo estaba (nunca
+        // descontó, entonces la NC tampoco puede devolver).
+        const noMueveStock = (AdmiteSinMovimientoStock(venta) && !!venta.sinMovimientoStock)
+            || await NotaCreditoSobreFacturaSinStock(connection, venta);
         // Entrega sin cargo: validación estructural y campos forzados acá (y no solo en Agregar)
         // para cubrir TODOS los caminos que llegan a AgregarBody, incluso un POST armado a mano.
         if (esProcesoSinCargo(venta.idProceso)) {
@@ -1227,8 +1240,8 @@ class VentasRepository{
         // seguridad real: no importa por qué se calculó mal el número, la base
         // lo rechaza (ER_DUP_ENTRY) y acá se recalcula contra el estado actual
         // en vez de dejar que el duplicado se guarde en silencio.
-        const consulta = " INSERT INTO ventas(idCaja,idProceso,nroProceso,idPunto,fecha,hora,idCliente,idLista,idEmpresa,idTComprobante,idTDescuento,descuento,codPromocion,redondeo,total,nroRelacionado,tipoRelacionado,estado,impaga,ajusteTransf,observacion,fechaEntrega,fechaVencimiento,usuarioAlta,motivoEntrega) " +
-                         " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?,?,?,?,?,?) ";
+        const consulta = " INSERT INTO ventas(idCaja,idProceso,nroProceso,idPunto,fecha,hora,idCliente,idLista,idEmpresa,idTComprobante,idTDescuento,descuento,codPromocion,redondeo,total,nroRelacionado,tipoRelacionado,estado,impaga,ajusteTransf,observacion,fechaEntrega,fechaVencimiento,usuarioAlta,motivoEntrega,sinMovimientoStock) " +
+                         " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?,?,?,?,?,?,?) ";
 
         const fechaVencimiento = await ObtenerFechaVencimiento(connection, venta.idProceso, venta.cliente?.id, venta.fecha);
 
@@ -1239,7 +1252,7 @@ class VentasRepository{
             // usuarioAlta: quién CREÓ la venta (§7.a del handoff) - toma el mismo
             // `usuario` que ya llega por parámetro para los movimientos de fondos, NO
             // se vuelve a setear en Modificar().
-            const parametros = [venta.idCaja,venta.idProceso, venta.nroProceso, venta.idPunto, moment(venta.fecha).format('YYYY-MM-DD'), moment().format('HH:mm'), venta.cliente?.id, venta.idListaPrecio, venta.idEmpresa, venta.idTipoComprobante, venta.idTipoDescuento, venta.descuento, venta.codPromocion, venta.redondeo, venta.total, venta.nroRelacionado, venta.tipoRelacionado, venta.estado, venta.impaga, venta.ajuste, venta.observacion ?? null, venta.fechaEntrega ? moment(venta.fechaEntrega).format('YYYY-MM-DD') : null, fechaVencimiento, usuario ?? null, venta.motivoEntrega ?? null];
+            const parametros = [venta.idCaja,venta.idProceso, venta.nroProceso, venta.idPunto, moment(venta.fecha).format('YYYY-MM-DD'), moment().format('HH:mm'), venta.cliente?.id, venta.idListaPrecio, venta.idEmpresa, venta.idTipoComprobante, venta.idTipoDescuento, venta.descuento, venta.codPromocion, venta.redondeo, venta.total, venta.nroRelacionado, venta.tipoRelacionado, venta.estado, venta.impaga, venta.ajuste, venta.observacion ?? null, venta.fechaEntrega ? moment(venta.fechaEntrega).format('YYYY-MM-DD') : null, fechaVencimiento, usuario ?? null, venta.motivoEntrega ?? null, venta.sinMovimientoStock ? 1 : 0];
 
             try {
                 [resultado] = await connection.query<ResultSetHeader>(consulta, parametros);
@@ -1306,7 +1319,7 @@ class VentasRepository{
             || (venta.idProceso == IdProceso.COTIZACION && venta.estado == EstadoVenta.FINALIZADA)
             || esProcesoSinCargo(venta.idProceso);
         const esMovimientoDeEntrada = venta.idProceso === IdProceso.NOTA_CREDITO || esDevolucionSinCargo(venta.idProceso);
-        if (!permitirNegativo && descuentaStockAhora && !esMovimientoDeEntrada && venta.productos?.length) {
+        if (!permitirNegativo && descuentaStockAhora && !esMovimientoDeEntrada && !noMueveStock && venta.productos?.length) {
             const origenReserva = await ProductosRepo.ObtenerIdOrigenReserva(connection, venta.nroRelacionado, venta.tipoRelacionado);
             await ProductosRepo.ValidarDisponibleReservas(connection, venta.productos, { excluirVenta: venta.id, origenReserva });
         }
@@ -1344,6 +1357,9 @@ class VentasRepository{
                 // en el sistema. Confirmado por diagnóstico (ago-2026) que nunca llegó a
                 // pasar en producción sólo porque nadie facturó un presupuesto todavía.
                 if(element.tipoItem === TipoItemVenta.PRESUPUESTO) continue;
+
+                // Factura sin movimiento de stock (o su NC): la línea se guarda pero el inventario no se toca.
+                if(noMueveStock) continue;
 
                 if(venta.idProceso === IdProceso.NOTA_CREDITO || esDevolucionSinCargo(venta.idProceso)){
                     await ProductosRepo.ActualizarInventario(connection, element, "+");
@@ -1406,7 +1422,8 @@ class VentasRepository{
             ?? await ValidarFacturacionDePedido(connection, venta)
             ?? await ValidarNotaCreditoSobreAdelanto(connection, venta)
             ?? await ValidarMotivoSinProductos(connection, venta)
-            ?? await ValidarPermisoSinProductos(connection, venta, usuario);
+            ?? await ValidarPermisoSinProductos(connection, venta, usuario)
+            ?? await ValidarSinMovimientoStock(connection, venta, usuario);
         if (errorPresupuesto) {
             connection.release();
             // Se lanza (antes se devolvía el texto con HTTP 200): el front tomaba el string como
@@ -1713,6 +1730,12 @@ class VentasRepository{
     // Modificar() sigue siendo el wrapper publico, sin cambio de comportamiento.
     // Mismo `facturando` que AgregarBody, mismo motivo.
     private async ModificarBody(connection: PoolConnection, venta:Venta, usuario: string, facturando: boolean = !!venta.factura, permitirNegativo: boolean = false): Promise<string> {
+        // Factura sin movimiento de stock (dic-2026): mismo criterio que en AgregarBody.
+        if (!permitirNegativo) {
+            const errorSinStock = await ValidarSinMovimientoStock(connection, venta, usuario);
+            if (errorSinStock) throw new AppError(CodigoError.VALIDACION, errorSinStock, 409, { modulo: 'VentasRepository', metodo: 'ModificarBody' });
+        }
+        const noMueveStock = AdmiteSinMovimientoStock(venta) && !!venta.sinMovimientoStock;
         // Nota de Empaque (oct-2026): solo se modifica en Pendiente/Aprobada y sin baja. El
         // chequeo va acá (backend, con el registro bloqueado dentro de la transacción) y no
         // solo en el front: UpdateVenta escribe `estado` a ciegas, así que reabrir y guardar
@@ -1829,7 +1852,7 @@ class VentasRepository{
         }
 
         // Reservas de stock (oct-2026): misma validación que en AgregarBody antes de descontar.
-        if (facturando && !permitirNegativo && venta.productos?.length) {
+        if (facturando && !permitirNegativo && !noMueveStock && venta.productos?.length) {
             const origenReserva = await ProductosRepo.ObtenerIdOrigenReserva(connection, venta.nroRelacionado, venta.tipoRelacionado);
             await ProductosRepo.ValidarDisponibleReservas(connection, venta.productos, { excluirVenta: venta.id, origenReserva });
         }
@@ -1844,7 +1867,7 @@ class VentasRepository{
                 // Mismo gate que en Agregar: un ítem no catalogado no mueve stock.
                 if(element.tipoItem === TipoItemVenta.PRESUPUESTO) continue;
 
-                if(facturando)
+                if(facturando && !noMueveStock)
                     await ProductosRepo.ActualizarInventario(connection, element, "-", permitirNegativo)
             }
         }
@@ -1948,7 +1971,8 @@ class VentasRepository{
             ?? (await ValidarFacturacionDePedido(connection, venta))
             ?? (await ValidarNotaCreditoSobreAdelanto(connection, venta))
             ?? (await ValidarMotivoSinProductos(connection, venta))
-            ?? (await ValidarPermisoSinProductos(connection, venta, usuario));
+            ?? (await ValidarPermisoSinProductos(connection, venta, usuario))
+            ?? (await ValidarSinMovimientoStock(connection, venta, usuario));
     }
 
     // F4.3 - HANDOFF blindaje facturacion y logs. Persiste la venta de un pendiente
@@ -2750,7 +2774,8 @@ async function UpdateVenta(connection, venta):Promise<void>{
                          " ajusteTransf = ?, " +
                          " observacion = ?, " +
                          " fechaEntrega = ?, " +
-                         " fechaVencimiento = ? " +
+                         " fechaVencimiento = ?, " +
+                         " sinMovimientoStock = ? " +
                          " WHERE id = ? ";
 
         // fechaVencimiento se calcula UNA sola vez, la primera vez que la venta pasa a
@@ -2764,7 +2789,7 @@ async function UpdateVenta(connection, venta):Promise<void>{
         const fechaVencimiento = ventaActual?.[0]?.fechaVencimiento
             ? moment(ventaActual[0].fechaVencimiento).format('YYYY-MM-DD')
             : await ObtenerFechaVencimiento(connection, venta.idProceso, venta.cliente?.id, venta.fecha);
-        const parametros = [venta.idProceso, venta.idPunto, moment(venta.fecha).format('YYYY-MM-DD'), moment().format('HH:mm'), venta.cliente.id, venta.idListaPrecio, venta.idEmpresa, venta.idTipoComprobante, venta.idTipoDescuento, venta.descuento, venta.codPromocion, venta.redondeo, venta.total, venta.nroRelacionado, venta.tipoRelacionado, venta.estado, venta.impaga, venta.ajuste, venta.observacion ?? null, venta.fechaEntrega ? moment(venta.fechaEntrega).format('YYYY-MM-DD') : null, fechaVencimiento, venta.id];
+        const parametros = [venta.idProceso, venta.idPunto, moment(venta.fecha).format('YYYY-MM-DD'), moment().format('HH:mm'), venta.cliente.id, venta.idListaPrecio, venta.idEmpresa, venta.idTipoComprobante, venta.idTipoDescuento, venta.descuento, venta.codPromocion, venta.redondeo, venta.total, venta.nroRelacionado, venta.tipoRelacionado, venta.estado, venta.impaga, venta.ajuste, venta.observacion ?? null, venta.fechaEntrega ? moment(venta.fechaEntrega).format('YYYY-MM-DD') : null, fechaVencimiento, venta.sinMovimientoStock ? 1 : 0, venta.id];
         await connection.query(consulta, parametros);
         
     } catch (error) {

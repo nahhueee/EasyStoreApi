@@ -87,6 +87,9 @@ import { Color, TallesProducto } from "./Producto";
     // ventaEstados.ts). Solo se completa en idProceso = ENTREGA_SIN_CARGO. Migración
     // 20261013220000_add_entrega_sin_cargo.
     motivoEntrega?:string;
+    // Factura fiscal emitida SIN descontar stock (dic-2026, solo usuarios con permiso). Su NC tampoco devuelve
+    // stock. Migración 20261216120000_add_sin_movimiento_stock y ventasSinStock.ts.
+    sinMovimientoStock?:boolean;
     estado:string = "";
     impaga:number = 0;
     // Factura backfilleada por regularizacion de correlatividad ARCA (sep-2026, ver
