@@ -3147,14 +3147,14 @@ async function CargarContenidoOrigen(connection, tipoRelacionado?: string, nroRe
         : null;
     if (idProcesoOrigen === null || !nroRelacionado) return null;
     const [filas]: any = await connection.query(
-        "SELECT id FROM ventas WHERE idProceso = ? AND nroProceso = ? AND fechaBaja IS NULL ORDER BY id DESC LIMIT 1",
+        "SELECT id, descuento, idTDescuento FROM ventas WHERE idProceso = ? AND nroProceso = ? AND fechaBaja IS NULL ORDER BY id DESC LIMIT 1",
         [idProcesoOrigen, nroRelacionado]
     );
     const idOrigen = filas?.[0]?.id;
     if (!idOrigen) return null;
     const productos = await ObtenerProductosVenta(connection, idOrigen, idProcesoOrigen);
     const servicios = await ObtenerServiciosVenta(connection, idOrigen);
-    return { origen: { tipo: tipoRelacionado!, nro: Number(nroRelacionado) }, contenido: ContenidoDeVenta({ productos, servicios }) };
+    return { origen: { tipo: tipoRelacionado!, nro: Number(nroRelacionado) }, contenido: ContenidoDeVenta({ productos, servicios, descuento: filas[0].descuento, idTipoDescuento: filas[0].idTDescuento }) };
 }
 
 // Persiste, en la propia NE, si difiere de su Pedido/Presupuesto de origen y en que. Se llama dentro

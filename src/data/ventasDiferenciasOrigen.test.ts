@@ -4,10 +4,11 @@ import assert from 'node:assert/strict';
 import { CalcularDiferencias, ContenidoDeVenta, DecidirRegistroOrigen, Contenido, LineaProducto, LineaServicio } from './ventasDiferenciasOrigen';
 
 const talles = (...v: number[]): number[] => [...v, ...Array(10 - v.length).fill(0)];
-const prod = (idProducto: number, nombre: string, cantidad: number, t: number[], tipoItem = 'CATALOGO', idLineaTalle: number | null = 1): LineaProducto =>
-    ({ tipoItem, idProducto, nombre, idLineaTalle, cantidad, talles: t });
-const serv = (idServicio: number, nombre: string, cantidad: number): LineaServicio => ({ idServicio, nombre, cantidad });
-const cont = (productos: LineaProducto[], servicios: LineaServicio[] = []): Contenido => ({ productos, servicios });
+const prod = (idProducto: number, nombre: string, cantidad: number, t: number[], tipoItem = 'CATALOGO', idLineaTalle: number | null = 1, total = 0, importeDescuento = 0): LineaProducto =>
+    ({ tipoItem, idProducto, nombre, idLineaTalle, cantidad, talles: t, total, importeDescuento });
+const serv = (idServicio: number, nombre: string, cantidad: number, total = 0, importeDescuento = 0): LineaServicio => ({ idServicio, nombre, cantidad, total, importeDescuento });
+const cont = (productos: LineaProducto[], servicios: LineaServicio[] = [], general = 0, tipo: number | null = null): Contenido =>
+    ({ productos, servicios, descuentoGeneral: { valor: general, tipo: general > 0 ? tipo : null } });
 
 const casos: Record<string, () => void> = {
     iguales: () => {
@@ -77,15 +78,15 @@ const casos: Record<string, () => void> = {
             servicios: [{ idServicio: 9, nomServicio: 'Bordado', cantidad: 2 }],
         };
         const c = ContenidoDeVenta(venta);
-        assert.deepEqual(c.productos[0], { tipoItem: 'CATALOGO', idProducto: 5, nombre: 'Chomba', idLineaTalle: 2, cantidad: 3, talles: talles(1, 2) });
+        assert.deepEqual(c.productos[0], { tipoItem: 'CATALOGO', idProducto: 5, nombre: 'Chomba', idLineaTalle: 2, cantidad: 3, talles: talles(1, 2), total: 0, importeDescuento: 0 });
         assert.equal(c.productos[1].tipoItem, 'PRESUPUESTO');
         assert.equal(c.productos[1].nombre, 'Bordado especial');
         assert.equal(c.productos[1].idLineaTalle, null);
         assert.deepEqual(c.productos[1].talles, talles());
-        assert.deepEqual(c.servicios, [{ idServicio: 9, nombre: 'Bordado', cantidad: 2 }]);
+        assert.deepEqual(c.servicios, [{ idServicio: 9, nombre: 'Bordado', cantidad: 2, total: 0, importeDescuento: 0 }]);
     },
     contenido_de_venta_tolera_listas_ausentes: () => {
-        assert.deepEqual(ContenidoDeVenta({} as any), { productos: [], servicios: [] });
+        assert.deepEqual(ContenidoDeVenta({} as any), { productos: [], servicios: [], descuentoGeneral: { valor: 0, tipo: null } });
     },
     decidir_sin_relacion_limpia: () => {
         const r = DecidirRegistroOrigen({ tipoRelacionado: undefined, nroRelacionado: undefined, origen: null, actual: cont([]) });
@@ -113,6 +114,49 @@ const casos: Record<string, () => void> = {
         assert.deepEqual(detalle.origen, { tipo: 'PRESUPUESTO', nro: 9 });
         assert.equal(detalle.cambiados.length, 1);
         assert.equal(detalle.cambiados[0].despues.cantidad, 6);
+    },
+    descuento_general_distinto: () => {
+        const l = [prod(1, 'Chomba', 4, talles(4), 'CATALOGO', 1, 1000, 100)];
+        const r = CalcularDiferencias(cont(l, [], 10, 1), cont(l, [], 5, 1))!;
+        assert.deepEqual(r.descuentos!.general, { antes: { valor: 10, tipo: 1 }, despues: { valor: 5, tipo: 1 } });
+        assert.deepEqual(r.descuentos!.items, []);
+        assert.deepEqual(r.cambiados, []);
+    },
+    descuento_general_igual_no_es_diferencia: () => {
+        // Con general en ambos lados los importes por item son ese general repartido: no se comparan.
+        const o = [prod(1, 'Chomba', 4, talles(4), 'CATALOGO', 1, 1000, 100)];
+        const a = [prod(1, 'Chomba', 4, talles(4), 'CATALOGO', 1, 1000, 101)];
+        assert.equal(CalcularDiferencias(cont(o, [], 10, 1), cont(a, [], 10, 1)), null);
+    },
+    descuento_por_item_distinto: () => {
+        const r = CalcularDiferencias(
+            cont([prod(1, 'Chomba', 4, talles(4), 'CATALOGO', 1, 1000, 100)]),
+            cont([prod(1, 'Chomba', 4, talles(4), 'CATALOGO', 1, 1000, 200)]))!;
+        assert.deepEqual(r.descuentos!.items, [{ item: 'Chomba', antes: 10, despues: 20 }]);
+        assert.equal(r.descuentos!.general, undefined);
+    },
+    descuento_por_item_en_servicio: () => {
+        const r = CalcularDiferencias(cont([], [serv(9, 'Bordado', 1, 500, 0)]), cont([], [serv(9, 'Bordado', 1, 500, 50)]))!;
+        assert.deepEqual(r.descuentos!.items, [{ item: 'Bordado', antes: 0, despues: 10 }]);
+    },
+    mismo_porcentaje_con_otra_cantidad_no_es_descuento: () => {
+        // 4 unidades al 10% y 6 unidades al 10%: cambia la cantidad, no el descuento.
+        const r = CalcularDiferencias(
+            cont([prod(1, 'Chomba', 4, talles(4), 'CATALOGO', 1, 1000, 100)]),
+            cont([prod(1, 'Chomba', 6, talles(6), 'CATALOGO', 1, 1500, 150)]))!;
+        assert.equal(r.descuentos, undefined);
+        assert.equal(r.cambiados.length, 1);
+    },
+    redondeo_de_centavos_no_es_diferencia: () => {
+        const o = [prod(1, 'Gorra', 1, talles(1), 'CATALOGO', 1, 1001, 100)];   // 9,99 %
+        const a = [prod(1, 'Gorra', 1, talles(1), 'CATALOGO', 1, 1001, 101)];   // 10,09 %
+        assert.equal(CalcularDiferencias(cont(o), cont(a)), null);
+    },
+    descuento_pasa_de_item_a_general: () => {
+        const l = [prod(1, 'Chomba', 4, talles(4), 'CATALOGO', 1, 1000, 100)];
+        const r = CalcularDiferencias(cont(l), cont(l, [], 10, 1))!;
+        assert.equal(r.descuentos!.general!.antes.valor, 0);
+        assert.equal(r.descuentos!.general!.despues.valor, 10);
     },
     talles_nan_o_null_del_origen_cuentan_como_cero: () => {
         // ObtenerProductosVenta hace parseInt(row['t7']) y un talle NULL en la base da NaN: el Pedido
