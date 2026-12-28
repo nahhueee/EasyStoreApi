@@ -3033,29 +3033,20 @@ async function ValidarFacturacionDePresupuesto(connection, venta:Venta): Promise
     // El importe se compara con tolerancia de 1 centavo por el redondeo de los decimales.
     const claveProducto = (idProducto, cantidad, precio) => `${idProducto}|${cantidad}|${Number(precio).toFixed(2)}`;
 
-    const esperados = new Map<string, number>();
-    for (const l of lineasOrigen) {
-        const k = claveProducto(l.idProducto, l.cantidad, l.precio);
-        esperados.set(k, (esperados.get(k) ?? 0) + 1);
-    }
-    for (const p of productosEnviados) {
-        const k = claveProducto(p.idProducto, p.cantidad, p.unitario);
-        const restantes = esperados.get(k);
-        if (!restantes) return `Los ítems no coinciden con el presupuesto Nro ${venta.nroRelacionado}. Un presupuesto se factura tal cual fue aprobado.`;
-        esperados.set(k, restantes - 1);
-    }
-
-    const esperadosServicio = new Map<string, number>();
-    for (const s of serviciosOrigen) {
-        const k = claveProducto(s.idServicio, s.cantidad, s.precio);
-        esperadosServicio.set(k, (esperadosServicio.get(k) ?? 0) + 1);
-    }
-    for (const s of serviciosEnviados) {
-        const k = claveProducto(s.idServicio, s.cantidad, s.unitario);
-        const restantes = esperadosServicio.get(k);
-        if (!restantes) return `Los servicios no coinciden con el presupuesto Nro ${venta.nroRelacionado}. Un presupuesto se factura tal cual fue aprobado.`;
-        esperadosServicio.set(k, restantes - 1);
-    }
+    // En Factura A/B, a los clientes con lista propia se les suma el 21% sobre el precio del presupuesto (dic-2026,
+    // ver PrecioItemSegunComprobante en addmod-ventas). Se admite el precio tal cual o con ese IVA, siempre el
+    // MISMO criterio para toda la venta: nunca una mezcla ni otro importe.
+    const esFacturaAoB = venta.idProceso === IdProceso.FACTURA
+        && [TipoComprobante.FACTURA_A, TipoComprobante.FACTURA_B].includes(venta.idTipoComprobante as number);
+    const factores = esFacturaAoB ? [1, 1.21] : [1];
+    const coinciden = (origen: string[], enviados: string[]) => [...origen].sort().join(';') === [...enviados].sort().join(';');
+    const clavesProductos = productosEnviados.map(p => claveProducto(p.idProducto, p.cantidad, p.unitario));
+    const clavesServicios = serviciosEnviados.map(s => claveProducto(s.idServicio, s.cantidad, s.unitario));
+    const itemsCoinciden = factores.some(f =>
+        coinciden(lineasOrigen.map(l => claveProducto(l.idProducto, l.cantidad, Number(l.precio) * f)), clavesProductos)
+        && coinciden(serviciosOrigen.map(s => claveProducto(s.idServicio, s.cantidad, Number(s.precio) * f)), clavesServicios));
+    if (!itemsCoinciden)
+        return `Los ítems no coinciden con el presupuesto Nro ${venta.nroRelacionado}. Un presupuesto se factura tal cual fue aprobado.`;
 
     return null;
 }
