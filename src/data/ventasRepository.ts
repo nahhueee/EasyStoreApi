@@ -308,7 +308,10 @@ class VentasRepository{
                     )
                 ) AS nro_comprobante,
                 pagos.metodos, pagos.montos,
-                IF(v.idProceso = 3, prendas.cantidad_prendas * -1, prendas.cantidad_prendas) cantidad_prendas,
+                -- Sin movimiento de stock (la venta o, si es NC, la que anula): la mercadería no se entregó,
+                -- no cuenta como prendas. Los importes no cambian.
+                IF((IFNULL(v.sinMovimientoStock, 0) = 1 OR IFNULL(vfo.sinMovimientoStock, 0) = 1), 0,
+                   IF(v.idProceso = 3, prendas.cantidad_prendas * -1, prendas.cantidad_prendas)) cantidad_prendas,
                 -- Mismo criterio de signo que cantidad_prendas: la NC guarda la cantidad
                 -- en positivo en ventas_servicios (ver InsertServicioVenta) y se niega aca,
                 -- para que el neto del periodo sea "vendido - acreditado".
@@ -330,6 +333,15 @@ class VentasRepository{
 
             LEFT JOIN empresas e 
                 ON e.id = v.idEmpresa
+
+            -- Factura/Cotización que anula una NC (ver cantidad_prendas). No duplica filas: UNIQUE(idProceso, nroProceso).
+            LEFT JOIN ventas vfo
+                ON v.idProceso = ${IdProceso.NOTA_CREDITO}
+               AND vfo.nroProceso = v.nroRelacionado
+               AND vfo.idProceso = CASE v.tipoRelacionado
+                                     WHEN 'FACTURA' THEN ${IdProceso.FACTURA}
+                                     WHEN 'COTIZACION' THEN ${IdProceso.COTIZACION}
+                                   END
 
             LEFT JOIN ventas_factura vf 
                 ON vf.idVenta = v.id
@@ -514,6 +526,14 @@ class VentasRepository{
                 LEFT JOIN materiales m ON m.id = prod.idMaterial
                 LEFT JOIN generos g ON g.id = prod.idGenero
                 LEFT JOIN colores col ON col.id = prod.idColor
+                -- Factura/Cotización que anula una NC: si fue sin movimiento de stock, ni ella ni la NC van al detalle.
+                LEFT JOIN ventas vfo
+                    ON v.idProceso = ${IdProceso.NOTA_CREDITO}
+                   AND vfo.nroProceso = v.nroRelacionado
+                   AND vfo.idProceso = CASE v.tipoRelacionado
+                                         WHEN 'FACTURA' THEN ${IdProceso.FACTURA}
+                                         WHEN 'COTIZACION' THEN ${IdProceso.COTIZACION}
+                                       END
             WHERE
                 v.fechaBaja IS NULL
                 AND v.estado IN ('Finalizada','Facturada')
@@ -533,6 +553,8 @@ class VentasRepository{
                 -- fila en blanco. Se excluyen del desglose por talle; su importe sigue
                 -- contando en la hoja Ventas, que es donde corresponde.
                 AND vp.tipoItem = '${TipoItemVenta.CATALOGO}'
+                AND IFNULL(v.sinMovimientoStock, 0) = 0
+                AND IFNULL(vfo.sinMovimientoStock, 0) = 0
                 ${filtro}
             ORDER BY v.fecha DESC, v.hora DESC;
             `

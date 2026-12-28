@@ -290,6 +290,8 @@ import { Color, TallesProducto } from "./Producto";
     nroProceso?:number;
     fecha?:Date;
     motivo?:string;
+    // Descripciones de las líneas de la factura de adelanto, unidas con " / ".
+    detalle?:string;
     total:number = 0;
     neto:number = 0;
     iva:number = 0;

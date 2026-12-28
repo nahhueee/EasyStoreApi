@@ -19,13 +19,12 @@ const COTA_SANIDAD_TOTAL_NE = 1.21;
 // Criterio ÚNICO de "factura de adelanto" (alias `v` = ventas): Factura fiscal ya emitida, con
 // UNA O MÁS líneas, todas no catalogadas (desde dic-2026 el adelanto puede detallar varios artículos con cantidad y
 // precio unitario; los adelantos de una sola línea anteriores siguen cumpliendo), sin servicios, sin documento
-// relacionado (así la deja el check "Sin productos o servicios" de addmod-ventas), con uno de los motivos de motivos_sin_productos, sin baja y sin NC fiscal asociada.
-// El motivo se cruza SIN filtrar motivos_sin_productos.fechaBaja a propósito: dar de baja un motivo solo deja de
-// ofrecerlo, no le quita a los adelantos ya emitidos su condición de adelanto. No lleva parámetros `?`.
+// relacionado (así la deja el check "Sin productos o servicios" de addmod-ventas), sin baja y sin NC fiscal asociada.
+// Se reconoce solo por su forma (dic-2026): el adelanto ya no lleva motivo en ventas.observacion (los anteriores
+// conservan el suyo y siguen cumpliendo). No lleva parámetros `?`.
 const SQL_ES_ADELANTO = `
     v.idProceso = ${IdProceso.FACTURA}
     AND v.fechaBaja IS NULL
-    AND v.observacion IN (SELECT descripcion FROM motivos_sin_productos)
     AND EXISTS (SELECT 1 FROM ventas_factura vf0 WHERE vf0.idVenta = v.id)
     AND IFNULL(v.nroRelacionado, 0) = 0
     AND EXISTS (SELECT 1 FROM ventas_productos vp WHERE vp.idVenta = v.id)
@@ -39,12 +38,17 @@ const SQL_ES_ADELANTO = `
           AND nc.idTComprobante IN (${COMPROBANTES_NC_FISCAL.join(', ')})
     )`;
 
+// Descripciones de las líneas del adelanto, para identificarlo en la NE (alias `v` = ventas).
+const SQL_DETALLE_LINEAS = `(SELECT GROUP_CONCAT(vp.descripcion ORDER BY vp.id SEPARATOR ' / ')
+                   FROM ventas_productos vp WHERE vp.idVenta = v.id) AS detalle`;
+
 function mapear(row: any): AdelantoVenta {
     const a = new AdelantoVenta();
     a.idFactura = row['idFactura'];
     a.nroProceso = row['nroProceso'];
     a.fecha = row['fecha'] ?? undefined;
     a.motivo = row['motivo'] ?? undefined;
+    a.detalle = row['detalle'] ?? undefined;
     a.total = parseFloat(row['total']);
     a.neto = parseFloat(row['neto']);
     a.iva = parseFloat(row['iva']);
@@ -61,7 +65,8 @@ function mapear(row: any): AdelantoVenta {
 export async function AdelantosDisponibles(connection: PoolConnection, idCliente: number, idNE?: number): Promise<AdelantoVenta[]> {
     const [rows]: any = await connection.query(
         `SELECT v.id AS idFactura, v.nroProceso, v.fecha, v.total, v.observacion AS motivo, v.idEmpresa,
-                e.razonSocial AS empresa, vf.tipoFactura, vf.ptoVenta, vf.ticket, vf.neto, vf.iva
+                e.razonSocial AS empresa, vf.tipoFactura, vf.ptoVenta, vf.ticket, vf.neto, vf.iva,
+                ${SQL_DETALLE_LINEAS}
          FROM ventas v
          INNER JOIN ventas_factura vf ON vf.idVenta = v.id
          LEFT JOIN empresas e ON e.id = v.idEmpresa
@@ -79,7 +84,8 @@ export async function AdelantosDisponibles(connection: PoolConnection, idCliente
 export async function AdelantosDeNE(connection: PoolConnection, idNE: number): Promise<AdelantoVenta[]> {
     const [rows]: any = await connection.query(
         `SELECT a.idFactura, v.nroProceso, v.fecha, a.total, v.observacion AS motivo, v.idEmpresa,
-                e.razonSocial AS empresa, vf.tipoFactura, vf.ptoVenta, vf.ticket, a.neto, a.iva
+                e.razonSocial AS empresa, vf.tipoFactura, vf.ptoVenta, vf.ticket, a.neto, a.iva,
+                ${SQL_DETALLE_LINEAS}
          FROM ventas_adelantos a
          INNER JOIN ventas v ON v.id = a.idFactura
          LEFT JOIN ventas_factura vf ON vf.idVenta = v.id
@@ -123,7 +129,7 @@ export async function ValidarNotaCreditoSobreAdelanto(connection: PoolConnection
 }
 
 // Factura o NC X "sin productos o servicios" (ver el check homónimo de addmod-ventas y de nota-credito-x): un
-// importe libre con motivo y sin mercadería. El payload no trae un flag, se reconoce por su forma:
+// importe libre sin mercadería (con motivo solo en la NC X). El payload no trae un flag, se reconoce por su forma:
 //  - NC X: sin productos ni servicios.
 //  - Factura: una sola línea no catalogada (la que arma addmod-ventas), sin servicios y sin documento relacionado
 //    (una línea no catalogada CON relacionado es un Presupuesto facturado, no un adelanto).
@@ -140,12 +146,12 @@ function EsComprobanteSinProductos(venta: Venta): boolean {
     return false;
 }
 
-// Una Factura o NC X sin productos solo puede llevar como motivo uno ACTIVO de motivos_sin_productos. El front solo
-// ofrece los activos, pero el POST se puede armar a mano: esta es la validación real. Devuelve el mensaje de error
-// (mismo contrato que ValidarNotaCreditoSobreAdelanto) o null si está todo bien. No se valida en Modificar: editar
-// la fecha o el punto de venta de un adelanto histórico cuyo motivo ya está de baja tiene que seguir siendo posible.
+// Una NC X sin productos solo puede llevar como motivo uno ACTIVO de motivos_sin_productos (la Factura de adelanto
+// dejó de llevar motivo en dic-2026). El front solo ofrece los activos, pero el POST se puede armar a mano: esta es la
+// validación real. Devuelve el mensaje de error (mismo contrato que ValidarNotaCreditoSobreAdelanto) o null si está
+// todo bien. No se valida en Modificar.
 export async function ValidarMotivoSinProductos(connection: PoolConnection, venta: Venta): Promise<string | null> {
-    if (!EsComprobanteSinProductos(venta)) return null;
+    if (venta.idProceso !== IdProceso.NOTA_CREDITO || !EsComprobanteSinProductos(venta)) return null;
 
     const motivo = venta.observacion ?? '';
     const [rows]: any = await connection.query(
